@@ -309,6 +309,12 @@ impl SaveUIElement {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_framework(mut self, framework: &str) -> Self {
+        self.framework_id = framework.into();
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn fixture(id: i32, name: &str, control_type: &str) -> Self {
         Self {
             runtime_id: vec![42, id],

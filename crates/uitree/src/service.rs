@@ -2,7 +2,8 @@
 //! short publication locks, and deadline-bound readers.
 use crate::{
     UITree,
-    capture::{Capture, CaptureKind, CaptureRequest, UiaCapture},
+    capture::{Capture, CaptureKind, CaptureRequest, ObservedScope, UiaCapture},
+    event_scope::{self, NativeSource},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -13,6 +14,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use uiautomation::types::StructureChangeType;
+use windows::Win32::UI::Accessibility::IUIAutomationElement;
 
 #[derive(Clone, Debug, thiserror::Error)]
 #[error(
@@ -46,6 +49,8 @@ impl From<&str> for PointPublishError {
 #[derive(Clone, Debug)]
 struct Dirty {
     kind: CaptureKind,
+    /// Requested again after its capture started; not satisfied by that capture.
+    again: Option<CaptureKind>,
     epoch: u64,
     retry_at: Instant,
     queued_at: Instant,
@@ -96,6 +101,16 @@ struct State {
     discovery_epoch: u64,
     point_publications: HashMap<usize, u64>,
     excluded_process: Option<u32>,
+    /// Target of the capture in progress, whose result events may contradict.
+    capturing: Option<usize>,
+    /// Changes to elements that are not cached, but that the capture in progress
+    /// may be reading right now. Applied once it is published.
+    uncached: Vec<(Vec<i32>, Change)>,
+}
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Region(CaptureKind),
+    Structure(StructureChangeType),
 }
 struct Shared {
     state: Mutex<State>,
@@ -163,6 +178,8 @@ impl TreeService {
                 discovery_epoch: 0,
                 point_publications: HashMap::new(),
                 excluded_process: None,
+                capturing: None,
+                uncached: Vec::new(),
             }),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -811,7 +828,10 @@ fn mark(s: &mut State, index: usize, kind: CaptureKind) {
             .is_some_and(|(_, p)| !p.identity().is_resolvable())
     {
         index = s.tree.get_tree().node(index).parent;
-        kind = CaptureKind::Subtree;
+        kind = match kind {
+            CaptureKind::Properties | CaptureKind::Observed => CaptureKind::Observed,
+            CaptureKind::Children | CaptureKind::Subtree => CaptureKind::Subtree,
+        };
     }
     // Desktop-wide invalidation is always decomposed into shallow membership
     // plus window patches; never send a desktop Subtree request implicitly.
@@ -831,11 +851,16 @@ fn mark(s: &mut State, index: usize, kind: CaptureKind) {
         s.invalidated_at
             .insert(properties.identity(), (s.epoch, kind));
     }
+    let tracked = event_scope::tracked(&s.tree, index);
     if let Some(ancestor) = s
         .dirty
         .iter()
         .find(|(id, d)| {
-            **id != index && d.kind == CaptureKind::Subtree && s.tree.is_descendant(index, **id)
+            // A capture in progress may have passed this element already.
+            **id != index
+                && Some(**id) != s.capturing
+                && event_scope::covers(d.kind, kind, tracked)
+                && s.tree.is_descendant(index, **id)
         })
         .map(|(&id, _)| id)
     {
@@ -845,7 +870,14 @@ fn mark(s: &mut State, index: usize, kind: CaptureKind) {
     if let Some(d) = s.dirty.get_mut(&index) {
         // Fixed coalescing window: later events cannot defer the first event forever
         // or defeat failure backoff. This is separate from coverage age.
-        d.kind = d.kind.max(kind);
+        if s.capturing == Some(index) {
+            d.again = Some(
+                d.again
+                    .map_or(kind, |again| event_scope::combine(again, kind, tracked)),
+            );
+        } else {
+            d.kind = event_scope::combine(d.kind, kind, tracked);
+        }
         d.epoch = s.epoch;
         return;
     }
@@ -854,6 +886,7 @@ fn mark(s: &mut State, index: usize, kind: CaptureKind) {
         index,
         Dirty {
             kind,
+            again: None,
             epoch: s.epoch,
             retry_at: queued_at + Duration::from_millis(20),
             queued_at,
@@ -896,7 +929,9 @@ fn waited_for(s: &State, id: usize) -> bool {
 fn retry_truncated(s: &mut State, failures: &HashMap<usize, u32>) {
     for node in s.tree.truncated_nodes() {
         let queued = s.dirty.iter().any(|(&id, d)| {
-            id == node || d.kind == CaptureKind::Subtree && s.tree.is_descendant(node, id)
+            id == node
+                || event_scope::covers(d.kind, CaptureKind::Children, true)
+                    && s.tree.is_descendant(node, id)
         });
         if queued {
             continue;
@@ -953,6 +988,9 @@ fn request(s: &State, target: usize, kind: CaptureKind) -> CaptureRequest {
         path,
         window_handle: s.tree.node(window).1.get_handle(),
         kind,
+        observed: (kind == CaptureKind::Observed)
+            .then(|| ObservedScope::of(&s.tree, target))
+            .flatten(),
         deadline: Instant::now() + s.capture_timeout,
     }
 }
@@ -978,12 +1016,15 @@ fn run<C: Capture>(shared: Arc<Shared>, mut capture: C) {
                 .filter(|(_, d)| d.retry_at <= Instant::now())
                 .min_by_key(|(i, d)| (jobs % 4 != 3 && !waited_for(&s, **i), d.epoch))
                 .map(|(&id, d)| (id, d.clone()));
+            s.capturing = next.as_ref().map(|(id, _)| *id);
+            s.uncached.clear();
             match next {
                 Some((id, dirty)) => Some((
                     id,
                     dirty.clone(),
                     request(&s, id, dirty.kind),
                     s.discovery_epoch,
+                    s.epoch,
                 )),
                 None => {
                     let delay = s
@@ -998,7 +1039,7 @@ fn run<C: Capture>(shared: Arc<Shared>, mut capture: C) {
                 }
             }
         };
-        let Some((id, dirty, request, discovery_epoch)) = job else {
+        let Some((id, dirty, request, discovery_epoch, started_epoch)) = job else {
             continue;
         };
         jobs = jobs.wrapping_add(1);
@@ -1015,6 +1056,7 @@ fn run<C: Capture>(shared: Arc<Shared>, mut capture: C) {
         .unwrap_or_else(|_| Err("Capture worker panicked; coverage retained for retry".into()));
         let phase = if result.is_ok() { "commit" } else { "capture" };
         let mut s = shared.state.lock().unwrap();
+        s.capturing = None;
         let existing: std::collections::HashSet<_> = s
             .tree
             .get_elements()
@@ -1029,6 +1071,7 @@ fn run<C: Capture>(shared: Arc<Shared>, mut capture: C) {
                         && (s.tree.is_descendant(id, window) || s.tree.is_descendant(window, id))
                 }))
         {
+            fold_again(&mut s, id);
             log::debug!(
                 "tree_capture_superseded target={} identity={:?} reason=point_discovery captured_epoch={} current_epoch={}",
                 id,
@@ -1052,10 +1095,14 @@ fn run<C: Capture>(shared: Arc<Shared>, mut capture: C) {
                     .dirty
                     .iter()
                     .filter(|(node, d)| {
-                        d.epoch <= dirty.epoch
+                        // Everything reported before the capture started.
+                        d.epoch <= started_epoch
                             && (**node == id
-                                || dirty.kind == CaptureKind::Subtree
-                                    && s.tree.is_descendant(**node, id))
+                                || event_scope::covers(
+                                    dirty.kind,
+                                    d.kind,
+                                    event_scope::tracked(&s.tree, **node),
+                                ) && s.tree.is_descendant(**node, id))
                     })
                     .map(|(&node, _)| node)
                     .collect();
@@ -1065,11 +1112,12 @@ fn run<C: Capture>(shared: Arc<Shared>, mut capture: C) {
                 if id == 0 {
                     s.membership_at = Instant::now();
                 }
-                // Still dirty because of events during the capture, but it did recover.
-                if let Some(d) = s.dirty.get_mut(&id) {
-                    d.error = None;
-                    d.failures = 0;
-                    d.failed_at = None;
+                // Changed again meanwhile: a new request, for that change only.
+                if let Some(d) = s.dirty.remove(&id) {
+                    mark(&mut s, id, d.again.unwrap_or(d.kind));
+                }
+                for (runtime_id, change) in std::mem::take(&mut s.uncached) {
+                    mark_by_id(&mut s, &runtime_id, change);
                 }
                 retry_truncated(&mut s, &failures);
             }
@@ -1086,6 +1134,7 @@ fn run<C: Capture>(shared: Arc<Shared>, mut capture: C) {
                     s.tree.revision(),
                     error
                 );
+                fold_again(&mut s, id);
                 let waited_for = waited_for(&s, id);
                 if let Some(d) = s.dirty.get_mut(&id) {
                     d.fail(format!("{phase}: {error}"), waited_for);
@@ -1112,6 +1161,215 @@ fn run<C: Capture>(shared: Arc<Shared>, mut capture: C) {
             wake();
         }
     }
+}
+
+/// Invalidate because of an event. Logs what first made a region stale.
+fn mark_event(s: &mut State, cause: impl std::fmt::Debug, (index, kind): (usize, CaptureKind)) {
+    if log::log_enabled!(log::Level::Debug) && !s.dirty.contains_key(&index) {
+        log::debug!("tree_event cause={cause:?} target={index} kind={kind:?}");
+    }
+    mark(s, index, kind);
+}
+/// The capture did not succeed: its retry must satisfy later requests as well.
+fn fold_again(s: &mut State, index: usize) {
+    if !s.tree.get_tree().has_node(index) {
+        return;
+    }
+    let tracked = event_scope::tracked(&s.tree, index);
+    if let Some(d) = s.dirty.get_mut(&index)
+        && let Some(again) = d.again.take()
+    {
+        d.kind = event_scope::combine(d.kind, again, tracked);
+    }
+}
+/// Invalidate every cached occurrence of a runtime ID. False if there is none.
+fn mark_by_id(s: &mut State, runtime_id: &[i32], change: Change) -> bool {
+    let targets = s.tree.indices_for_id(runtime_id);
+    for &target in &targets {
+        match change {
+            Change::Region(kind) => mark_event(s, change, (target, kind)),
+            Change::Structure(kind) => {
+                let region = event_scope::structure_change(&s.tree, target, kind);
+                mark_event(s, change, region);
+            }
+        }
+    }
+    !targets.is_empty()
+}
+/// An event about one element below `owner`. If it is not cached there is nothing
+/// to correct, unless a capture in progress is reading it: then decide afterwards.
+fn mark_element(s: &mut State, owner: usize, runtime_id: Vec<i32>, change: Change) -> bool {
+    if mark_by_id(s, &runtime_id, change) {
+        return true;
+    }
+    if let Some(index) = s.capturing
+        && s.tree.get_tree().has_node(index)
+        && (s.tree.is_descendant(index, owner) || s.tree.is_descendant(owner, index))
+    {
+        if s.uncached.len() < MAX_UNCACHED {
+            s.uncached.push((runtime_id, change));
+        } else {
+            mark(s, index, CaptureKind::Observed);
+        }
+    }
+    false
+}
+const MAX_UNCACHED: usize = 1024;
+
+/// Elements reported as added below a window but not cached yet. Their parent is
+/// looked up on the event thread, since callbacks must not call the provider.
+#[derive(Default)]
+struct Arrivals {
+    pending: Vec<Arrival>,
+    /// Windows with more arrivals than are worth tracing individually.
+    overflow: HashSet<usize>,
+}
+struct Arrival {
+    owner: usize,
+    runtime_id: Vec<i32>,
+    element: windows::core::AgileReference<IUIAutomationElement>,
+}
+const MAX_ARRIVALS: usize = 64;
+const ARRIVAL_BUDGET: Duration = Duration::from_millis(100);
+impl Arrivals {
+    fn push(&mut self, owner: usize, runtime_id: Vec<i32>, sender: &uiautomation::UIElement) {
+        if self.overflow.contains(&owner) || self.pending.iter().any(|a| a.runtime_id == runtime_id)
+        {
+            return;
+        }
+        let element: &IUIAutomationElement = sender.as_ref();
+        match windows::core::AgileReference::new(element) {
+            Ok(element) if self.pending.len() < MAX_ARRIVALS => self.pending.push(Arrival {
+                owner,
+                runtime_id,
+                element,
+            }),
+            _ => {
+                self.overflow.insert(owner);
+            }
+        }
+    }
+}
+/// The nearest cached ancestor of an added element, and the IDs of uncached
+/// ancestors in between. None if the element is gone again; Err if it cannot be placed.
+fn cached_parent(
+    shared: &Shared,
+    walker: &uiautomation::UITreeWalker,
+    arrival: &Arrival,
+) -> Result<Option<(usize, Vec<Vec<i32>>)>, String> {
+    let mut uncached = Vec::new();
+    let gone = |e: &uiautomation::Error| {
+        e.code() == windows::Win32::UI::Accessibility::UIA_E_ELEMENTNOTAVAILABLE as i32
+    };
+    let mut element =
+        uiautomation::UIElement::from(arrival.element.resolve().map_err(|e| e.to_string())?);
+    for _ in 0..32 {
+        let parent = walker.get_parent(&element).and_then(|parent| {
+            let id = parent.get_runtime_id()?;
+            let handle: isize = parent.get_native_window_handle()?.into();
+            Ok((parent, id, handle))
+        });
+        let (parent, id, handle) = match parent {
+            Ok(parent) => parent,
+            Err(e) if gone(&e) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let s = shared.state.lock().unwrap();
+        let mut matches = s
+            .tree
+            .indices_for_id(&id)
+            .into_iter()
+            .filter(|&index| s.tree.node(index).1.get_handle() == handle);
+        match (matches.next(), matches.next()) {
+            (Some(index), None) => return Ok(Some((index, uncached))),
+            (Some(_), Some(_)) => return Err("ambiguous parent".into()),
+            _ => {
+                uncached.push(id);
+                element = parent;
+            }
+        }
+    }
+    Err("no cached ancestor".into())
+}
+fn place_arrivals(
+    shared: &Shared,
+    walker: Option<&uiautomation::UITreeWalker>,
+    arrivals: &Mutex<Arrivals>,
+) {
+    let Arrivals {
+        pending,
+        mut overflow,
+    } = std::mem::take(&mut *arrivals.lock().unwrap());
+    if pending.is_empty() && overflow.is_empty() {
+        return;
+    }
+    let started = Instant::now();
+    for arrival in pending {
+        // An overflowing window is refreshed as a whole anyway.
+        if overflow.contains(&arrival.owner) {
+            continue;
+        }
+        let parent = match walker {
+            Some(walker) if started.elapsed() < ARRIVAL_BUDGET => {
+                cached_parent(shared, walker, &arrival)
+            }
+            _ => Err("no time to look up the parent".into()),
+        };
+        let mut s = shared.state.lock().unwrap();
+        match parent {
+            Ok(Some((index, uncached))) if s.tree.get_tree().has_node(index) => {
+                // A capture in progress may add these with their older child lists.
+                for id in uncached {
+                    let change = Change::Structure(StructureChangeType::ChildrenBulkAdded);
+                    mark_element(&mut s, arrival.owner, id, change);
+                }
+                let region = event_scope::membership(&s.tree, index);
+                mark_event(&mut s, "ChildAdded", region);
+            }
+            // Gone again, or its ancestor is; the removal raises its own event.
+            Ok(_) => {}
+            Err(reason) => {
+                log::debug!("tree_event_unplaced owner={} {reason}", arrival.owner);
+                overflow.insert(arrival.owner);
+            }
+        }
+    }
+    let mut s = shared.state.lock().unwrap();
+    for owner in overflow {
+        if s.tree.get_tree().has_node(owner) {
+            mark_event(&mut s, "ChildAdded", (owner, CaptureKind::Observed));
+        }
+    }
+    drop(s);
+    shared.changed.notify_all();
+}
+
+/// The cached node closest to a window. A destroyed window has no ancestors left,
+/// but may still be cached itself.
+fn native_source(
+    handles: &HashMap<isize, usize>,
+    hwnd: windows::Win32::Foundation::HWND,
+) -> NativeSource {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_PARENT, GetAncestor};
+    if let Some(&index) = handles.get(&(hwnd.0 as isize)) {
+        return NativeSource::Cached(index);
+    }
+    let mut current = hwnd;
+    for level in 0..64 {
+        // SAFETY: read-only query; stale handles yield a null result.
+        current = unsafe { GetAncestor(current, GA_PARENT) };
+        if current.is_invalid() {
+            break;
+        }
+        if let Some(&index) = handles.get(&(current.0 as isize)) {
+            return if level == 0 {
+                NativeSource::Parent(index)
+            } else {
+                NativeSource::Ancestor(index)
+            };
+        }
+    }
+    NativeSource::Unknown
 }
 
 /// Event callbacks must not synchronously call the live provider. Runtime identity
@@ -1148,12 +1406,16 @@ fn start_events(shared: Arc<Shared>, excluded_process: Option<u32>) {
     thread::spawn(move || {
         use uiautomation::{
             events::*,
-            types::{StructureChangeType, TreeScope, UIProperty},
+            types::{TreeScope, UIProperty},
         };
         let mut monitor = winevent_monitor::WinEventMonitor::try_new().ok();
         let automation = bromium_common::get_ui_automation_instance().ok();
         let mut subscriptions = HashMap::new();
         let mut desktop_handler = None;
+        let arrivals = Arc::new(Mutex::new(Arrivals::default()));
+        let walker = automation
+            .as_ref()
+            .and_then(|a| a.get_control_view_walker().ok());
         if let Some(a) = &automation
             && let Ok(root) = a.get_root_element()
         {
@@ -1247,50 +1509,61 @@ fn start_events(shared: Arc<Shared>, excluded_process: Option<u32>) {
                         move |sender: &uiautomation::UIElement, property: UIProperty| {
                             let id = event_runtime_id(sender);
                             let mut s = state.state.lock().unwrap();
-                            if s.tree.get_tree().has_node(owner) {
-                                let target = id.as_ref().and_then(|id| s.tree.index_for_id(id));
-                                let kind = if property == UIProperty::BoundingRectangle
-                                    || target.is_none()
-                                {
-                                    CaptureKind::Subtree
-                                } else {
-                                    CaptureKind::Properties
-                                };
-                                mark(&mut s, target.unwrap_or(owner), kind);
-                                state.changed.notify_all();
+                            if !s.tree.get_tree().has_node(owner) {
+                                return;
                             }
+                            // Moving a container moves its contents, without further events.
+                            let kind = if property == UIProperty::BoundingRectangle {
+                                CaptureKind::Observed
+                            } else {
+                                CaptureKind::Properties
+                            };
+                            match id.filter(|id| !id.is_empty()) {
+                                Some(id) => {
+                                    mark_element(&mut s, owner, id, Change::Region(kind));
+                                }
+                                None => {
+                                    mark_event(&mut s, property, (owner, CaptureKind::Observed));
+                                }
+                            }
+                            state.changed.notify_all();
                         },
                     );
                     let state = Arc::clone(&shared);
+                    let added = Arc::clone(&arrivals);
                     let structure: UIStructureChangeEventHandler = (Box::new(
                         move |sender: &uiautomation::UIElement,
                               kind: StructureChangeType,
                               _: Option<&[i32]>| {
                             let id = event_runtime_id(sender);
                             let mut s = state.state.lock().unwrap();
-                            if s.tree.get_tree().has_node(owner) {
-                                let target = id.as_ref().and_then(|id| s.tree.index_for_id(id));
-                                let (target, kind) = match target {
-                                    Some(index) if kind == StructureChangeType::ChildAdded => (
-                                        s.tree.get_tree().node(index).parent,
-                                        CaptureKind::Children,
-                                    ),
-                                    Some(index)
-                                        if matches!(
-                                            kind,
-                                            StructureChangeType::ChildrenInvalidated
-                                                | StructureChangeType::ChildrenBulkAdded
-                                                | StructureChangeType::ChildrenBulkRemoved
-                                        ) =>
-                                    {
-                                        (index, CaptureKind::Subtree)
-                                    }
-                                    Some(index) => (index, CaptureKind::Children),
-                                    None => (owner, CaptureKind::Subtree),
-                                };
-                                mark(&mut s, target, kind);
-                                state.changed.notify_all();
+                            if !s.tree.get_tree().has_node(owner) {
+                                return Ok(());
                             }
+                            match id.filter(|id| !id.is_empty()) {
+                                Some(id) => {
+                                    let cached = mark_element(
+                                        &mut s,
+                                        owner,
+                                        id.clone(),
+                                        Change::Structure(kind),
+                                    );
+                                    // An unread window has no child list to correct.
+                                    let reading = s.capturing.is_some_and(|index| {
+                                        s.tree.is_descendant(index, owner)
+                                            || s.tree.is_descendant(owner, index)
+                                    });
+                                    if !cached
+                                        && kind == StructureChangeType::ChildAdded
+                                        && (reading || event_scope::tracked(&s.tree, owner))
+                                    {
+                                        drop(s);
+                                        added.lock().unwrap().push(owner, id, sender);
+                                    }
+                                }
+                                None => mark_event(&mut s, kind, (owner, CaptureKind::Observed)),
+                            }
+                            state.changed.notify_all();
                             Ok(())
                         },
                     )
@@ -1330,11 +1603,12 @@ fn start_events(shared: Arc<Shared>, excluded_process: Option<u32>) {
                     // Only already observed contents need a startup repair; untouched windows stay lazy.
                     let mut s = shared.state.lock().unwrap();
                     if s.tree.coverage(owner).is_some_and(|c| c.children_observed) {
-                        mark(&mut s, owner, CaptureKind::Subtree);
+                        mark(&mut s, owner, CaptureKind::Observed);
                     }
                     shared.changed.notify_all();
                 }
             }
+            place_arrivals(&shared, walker.as_ref(), &arrivals);
             if let Some(monitor) = &mut monitor {
                 let events = monitor.check_for_events();
                 let overflow = monitor.take_overflow();
@@ -1343,83 +1617,43 @@ fn start_events(shared: Arc<Shared>, excluded_process: Option<u32>) {
                     if overflow {
                         mark(&mut s, 0, CaptureKind::Children);
                         for window in s.tree.children(0).to_vec() {
-                            mark(&mut s, window, CaptureKind::Subtree);
+                            mark_event(&mut s, "WinEventOverflow", (window, CaptureKind::Observed));
                         }
                     }
+                    let mut handles = HashMap::new();
+                    for element in s.tree.get_elements() {
+                        let handle = element.get_element_props().get_handle();
+                        // Desktop membership is handled separately from windows.
+                        if handle != 0 && element.get_tree_index() != 0 {
+                            handles.entry(handle).or_insert(element.get_tree_index());
+                        }
+                    }
+                    // Repetitions within one batch add nothing.
+                    let mut seen = HashSet::new();
                     for event in events {
-                        use winevent_monitor::{Event, NamedEvent};
                         if event.object_id < 0 && event.object_id != -4 {
                             continue;
                         }
                         let hwnd = event.get_hwnd();
-                        if excluded_window(hwnd.0 as isize, excluded_process) {
+                        let window_object = event.object_id == 0;
+                        if !seen.insert((event.get_event(), window_object, hwnd.0 as isize))
+                            || excluded_window(hwnd.0 as isize, excluded_process)
+                        {
                             continue;
                         }
-                        let root = unsafe {
-                            windows::Win32::UI::WindowsAndMessaging::GetAncestor(
-                                hwnd,
-                                windows::Win32::UI::WindowsAndMessaging::GA_ROOT,
-                            )
-                        };
-                        let handle = if root.is_invalid() {
-                            hwnd.0 as isize
-                        } else {
-                            root.0 as isize
-                        };
-                        // Destroy notifications arrive after the HWND has ceased to resolve.
-                        // Recover its owning window from the committed native identity first.
-                        let cached_target = s
-                            .tree
-                            .get_elements()
-                            .iter()
-                            .find(|e| e.get_element_props().get_handle() == hwnd.0 as isize)
-                            .map(|e| e.get_tree_index());
-                        let window = cached_target
-                            .map(|id| s.tree.owning_window(id))
-                            .filter(|&id| id != 0)
-                            .or_else(|| {
-                                s.tree
-                                    .children(0)
-                                    .iter()
-                                    .copied()
-                                    .find(|&i| s.tree.node(i).1.get_handle() == handle)
-                            });
-                        if let Some(window) = window {
-                            match event.get_event() {
-                                Event::Named(NamedEvent::SystemForeground) => {}
-                                Event::Named(NamedEvent::ObjectNameChange)
-                                    if event.object_id == 0 =>
-                                {
-                                    let target = s
-                                        .tree
-                                        .get_elements()
-                                        .iter()
-                                        .find(|e| {
-                                            e.get_element_props().get_handle() == hwnd.0 as isize
-                                        })
-                                        .map(|e| e.get_tree_index())
-                                        .unwrap_or(window);
-                                    mark(&mut s, target, CaptureKind::Properties);
-                                }
-                                Event::Named(
-                                    NamedEvent::ObjectCreate
-                                    | NamedEvent::ObjectDestroy
-                                    | NamedEvent::ObjectShow
-                                    | NamedEvent::ObjectHide,
-                                ) if event.object_id == 0 => {
-                                    if let Some(target) = cached_target {
-                                        let parent = s.tree.get_tree().node(target).parent;
-                                        mark(&mut s, parent, CaptureKind::Children);
-                                    } else if hwnd.0 as isize == handle {
-                                        mark(&mut s, 0, CaptureKind::Children);
-                                    } else {
-                                        mark(&mut s, window, CaptureKind::Subtree);
-                                    }
-                                }
-                                _ => mark(&mut s, window, CaptureKind::Subtree),
-                            }
-                        } else {
-                            mark(&mut s, 0, CaptureKind::Children);
+                        // SAFETY: read-only query; stale handles are reported as hidden.
+                        let visible = unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd)
+                        }
+                        .as_bool();
+                        if let Some(region) = event_scope::native_change(
+                            &s.tree,
+                            event.get_event(),
+                            window_object,
+                            native_source(&handles, hwnd),
+                            visible,
+                        ) {
+                            mark_event(&mut s, event.get_event(), region);
                         }
                     }
                     shared.changed.notify_all();
@@ -1552,7 +1786,7 @@ mod tests {
             let mut s = service.shared.state.lock().unwrap();
             mark(&mut s, weak[0], CaptureKind::Properties);
             let parent = s.tree.index_for_id(&[42, 2]).unwrap();
-            assert_eq!(s.dirty[&parent].kind, CaptureKind::Subtree);
+            assert_eq!(s.dirty[&parent].kind, CaptureKind::Observed);
             assert!(!s.dirty.contains_key(&weak[0]));
             s.tree.commit(0, rows()).unwrap();
         }
@@ -2536,6 +2770,205 @@ mod tests {
         assert!(s.dirty[&1].epoch > epoch);
         mark(&mut s, 0, CaptureKind::Subtree);
         assert_eq!(s.dirty[&0].kind, CaptureKind::Children);
+    }
+
+    /// Serves a fixed desktop exactly within the requested scope.
+    struct Exact {
+        live: Observation,
+        calls: Arc<Mutex<Vec<(i32, CaptureKind)>>>,
+    }
+    impl Capture for Exact {
+        fn capture(&mut self, r: &CaptureRequest, _: &AtomicBool) -> Result<Observation, String> {
+            fn find(node: &Observation, id: &[i32]) -> Option<Observation> {
+                if node.properties.get_runtime_id() == id {
+                    return Some(node.clone());
+                }
+                node.children.iter().flatten().find_map(|c| find(c, id))
+            }
+            let id = r.target.as_ref().unwrap().get_runtime_id();
+            self.calls.lock().unwrap().push((id[1], r.kind));
+            let mut found = find(&self.live, id).ok_or("gone")?;
+            match r.kind {
+                CaptureKind::Properties => found.children = None,
+                CaptureKind::Children => {
+                    for child in found.children.iter_mut().flatten() {
+                        child.children = None;
+                    }
+                }
+                CaptureKind::Observed => found = ObservedScope::apply(r.observed.as_ref(), &found),
+                CaptureKind::Subtree => {}
+            }
+            Ok(found)
+        }
+    }
+    fn wait_clean(service: &TreeService) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut s = service.shared.state.lock().unwrap();
+        while !s.dirty.is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "repairs did not finish: {:?}",
+                s.dirty
+            );
+            s = service.shared.changed.wait_timeout(s, remaining).unwrap().0;
+        }
+    }
+
+    #[test]
+    fn an_event_refreshes_what_was_read_and_a_query_reads_the_rest() {
+        let leaf = |id| obs(id, Some(vec![]));
+        let live = obs(
+            1,
+            Some(vec![obs(
+                2,
+                Some(vec![leaf(3), obs(4, Some(vec![leaf(5)]))]),
+            )]),
+        );
+        let known = obs(
+            1,
+            Some(vec![obs(2, Some(vec![leaf(3), obs(4, None), leaf(6)]))]),
+        );
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let c = calls.clone();
+        let service = TreeService::with_capture(UITree::from_observation(known).unwrap(), || {
+            Exact { live, calls: c }
+        });
+        let window = service.snapshot().index_for_id(&[42, 2]).unwrap();
+        service.invalidate(window, CaptureKind::Observed);
+        wait_clean(&service);
+        let tree = service.snapshot();
+        assert!(tree.index_for_id(&[42, 6]).is_none(), "removal is noticed");
+        assert!(tree.index_for_id(&[42, 5]).is_none(), "unread stays unread");
+        let tree = service
+            .ensure(None, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(tree.index_for_id(&[42, 5]).is_some());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [(2, CaptureKind::Observed), (4, CaptureKind::Subtree)]
+        );
+    }
+
+    #[test]
+    fn a_pending_read_survives_an_event_repair_of_its_window() {
+        let live = obs(
+            1,
+            Some(vec![obs(2, Some(vec![obs(3, Some(vec![obs(4, None)]))]))]),
+        );
+        let known = obs(1, Some(vec![obs(2, Some(vec![obs(3, None)]))]));
+        let service =
+            TreeService::with_capture(UITree::from_observation(known).unwrap(), || Exact {
+                live,
+                calls: Arc::default(),
+            });
+        let [window, list] = [2, 3].map(|id| service.snapshot().index_for_id(&[42, id]).unwrap());
+        {
+            let mut s = service.shared.state.lock().unwrap();
+            mark(&mut s, list, CaptureKind::Properties);
+            mark(&mut s, window, CaptureKind::Observed);
+            mark(&mut s, list, CaptureKind::Children); // expanded in UI Explore
+            assert_eq!(s.dirty[&list].kind, CaptureKind::Children);
+        }
+        wait_clean(&service);
+        assert!(service.snapshot().index_for_id(&[42, 4]).is_some());
+    }
+
+    /// Window 2 > lists 3 and 4; the first capture of the window blocks until
+    /// released, then returns what it read before.
+    #[test]
+    fn events_during_a_capture_are_repaired_individually() {
+        struct Slow {
+            started: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+            calls: Arc<Mutex<Vec<(i32, CaptureKind)>>>,
+        }
+        let leaf = |id| obs(id, Some(vec![]));
+        impl Capture for Slow {
+            fn capture(
+                &mut self,
+                r: &CaptureRequest,
+                _: &AtomicBool,
+            ) -> Result<Observation, String> {
+                let leaf = |id| obs(id, Some(vec![]));
+                let id = r.target.as_ref().unwrap().get_runtime_id()[1];
+                self.calls.lock().unwrap().push((id, r.kind));
+                if id == 2 {
+                    self.started.send(()).unwrap();
+                    self.release.recv().unwrap();
+                    return Ok(obs(2, Some(vec![leaf(3), leaf(4), leaf(5)])));
+                }
+                Ok(leaf(id))
+            }
+        }
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let c = calls.clone();
+        let service = TreeService::with_capture(
+            UITree::from_observation(obs(1, Some(vec![obs(2, Some(vec![leaf(3), leaf(4)]))])))
+                .unwrap(),
+            move || Slow {
+                started: started_tx,
+                release: release_rx,
+                calls: c,
+            },
+        );
+        let tree = service.snapshot();
+        let [window, list, other] = [2, 3, 4].map(|id| tree.index_for_id(&[42, id]).unwrap());
+        service.invalidate(window, CaptureKind::Subtree);
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        {
+            let mut s = service.shared.state.lock().unwrap();
+            assert_eq!(s.capturing, Some(window));
+            mark(&mut s, list, CaptureKind::Children);
+            let name = Change::Region(CaptureKind::Properties);
+            // 5 is new and being read; 6 never appears.
+            assert!(!mark_element(&mut s, window, vec![42, 5], name));
+            assert!(!mark_element(&mut s, window, vec![42, 6], name));
+            assert!(!s.dirty.contains_key(&other));
+        }
+        release.send(()).unwrap();
+        wait_clean(&service);
+        let mut calls = calls.lock().unwrap().clone();
+        assert_eq!(calls.remove(0), (2, CaptureKind::Subtree));
+        calls.sort_unstable_by_key(|(id, _)| *id);
+        assert_eq!(
+            calls,
+            [(3, CaptureKind::Children), (5, CaptureKind::Properties)]
+        );
+    }
+
+    #[test]
+    fn a_target_changed_during_its_capture_is_repaired_for_that_change_only() {
+        let service = TreeService::with_capture(
+            UITree::from_observation(obs(1, Some(vec![obs(2, Some(vec![]))]))).unwrap(),
+            || Fake {
+                calls: Arc::default(),
+                delay: Duration::ZERO,
+            },
+        );
+        let window = service.snapshot().index_for_id(&[42, 2]).unwrap();
+        let mut s = service.shared.state.lock().unwrap();
+        mark(&mut s, window, CaptureKind::Subtree);
+        s.capturing = Some(window);
+        mark(&mut s, window, CaptureKind::Properties);
+        let d = &s.dirty[&window];
+        assert_eq!(d.kind, CaptureKind::Subtree);
+        assert_eq!(d.again, Some(CaptureKind::Properties));
+        mark(&mut s, window, CaptureKind::Children);
+        fold_again(&mut s, window);
+        assert_eq!(s.dirty[&window].kind, CaptureKind::Subtree);
+        assert_eq!(s.dirty[&window].again, None);
+        // Not reading anything: an uncached element is of no interest.
+        s.capturing = None;
+        mark_element(
+            &mut s,
+            window,
+            vec![42, 9],
+            Change::Region(CaptureKind::Properties),
+        );
+        assert!(s.uncached.is_empty());
     }
 
     #[test]

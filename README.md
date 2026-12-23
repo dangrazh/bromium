@@ -40,6 +40,8 @@ invalidation requires a new lookup rather than retargeting a retry.
 Queries validate relevant coverage within a deadline. If coverage remains stale,
 they raise `bromium.StaleTreeError(TimeoutError)` with `reason`, `scope`,
 `revision`, and `coverage`. Stale coverage is not a definitive no-match.
+Events only refresh parts of a window that have been read before; contents nobody
+has asked for are not read in the background.
 A region that repeatedly cannot be read is retried less and less often in the
 background (up to once a minute). Queries that need it, and explicit refreshes,
 do not wait for that delay.

@@ -20,6 +20,7 @@ pub type UIElementInTreeIter = UIElementInTree;
 
 pub mod capture;
 mod event_handler;
+mod event_scope;
 mod service;
 pub use service::{StaleTree, TreeService};
 mod point;

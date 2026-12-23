@@ -75,11 +75,13 @@ Each `WinDriver` and the UI Explore app holds a `TreeService`. Clones share one 
 
 Rules that keep it correct:
 
-- Mark regions through `invalidate*` / `request_*` (internally `mark`), choosing the narrowest `CaptureKind`: `Properties`, `Children` or `Subtree`. A desktop-root request is always reduced to `Children`; never walk the whole desktop as one subtree.
+- Mark regions through `invalidate*` / `request_*` (internally `mark`), choosing the narrowest `CaptureKind`: `Properties`, `Children`, `Observed` (refresh only what was already read) or `Subtree` (read everything; for queries and explicit requests, never for events). A desktop-root request is always reduced to `Children`; never walk the whole desktop as one subtree.
 - `mark` coalesces events for 20 ms. Each repair is tagged with an epoch, so events that arrive during a capture leave the region dirty.
 - Startup captures top-level windows only. Descendants stay *unobserved* until a query or GUI expansion needs them. `Observation.children == None` means "not enumerated", which is different from an empty list.
 - Queries expire coverage by age: desktop membership after 2 s, queried windows after 30 s.
 - Failed repairs back off per region: 1, 2, 4 … 60 s in the background, at most 5 s while a query or expanded GUI branch needs the region. A new query retries within 1 s of the last failure; explicit refreshes (`refresh`, `request_region`) retry at once and reset the count, so never call them per frame (`request_children` is safe). Events never shorten a backoff.
+- `event_scope.rs` decides which region an event affects; keep it free of locks and provider calls. Newly added elements are not cached, so the event thread (not the callback) looks up their parent and re-lists only that.
+- Events that arrive during a capture are kept apart from it (`Dirty::again`, `State::uncached`) and repaired individually afterwards. Merging them into the running capture would make a busy window repeat full reads forever.
 - Never hold the state lock across a provider call.
 - An element that vanishes mid-capture (`UIA_E_ELEMENTNOTAVAILABLE`) must not fail the whole capture. `capture_children.rs` lists the parent's children once more, then records a `MembershipGap`: `Skipped` (usable, but locators there are not certified unique) or `Truncated` (stays unobserved; only that node is retried). Other errors still abort. Windows describes this code as "An event was unable to invoke any of the subscribers".
 

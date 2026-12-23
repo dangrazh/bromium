@@ -1,4 +1,5 @@
 //! Bounded-scope acquisition. COM objects stay on the capture worker.
+pub use crate::event_scope::ObservedScope;
 use crate::{ElementIdentity, MembershipGap, Observation, SaveUIElement, UITree, UITreeError};
 #[path = "capture_children.rs"]
 mod membership;
@@ -23,6 +24,10 @@ use uiautomation::{
 pub enum CaptureKind {
     Properties,
     Children,
+    /// Refresh what has already been read (`CaptureRequest::observed`), at any
+    /// depth, without reading more. For events, which nobody is waiting for.
+    Observed,
+    /// Everything below the target.
     Subtree,
 }
 
@@ -33,7 +38,18 @@ pub struct CaptureRequest {
     pub path: Vec<ElementIdentity>,
     pub window_handle: isize,
     pub kind: CaptureKind,
+    /// Set for `CaptureKind::Observed`; None if the target was never expanded.
+    pub observed: Option<ObservedScope>,
     pub deadline: Instant,
+}
+
+/// How far a walk descends below one element.
+#[derive(Clone, Copy)]
+enum Reach<'a> {
+    Levels(usize),
+    Observed(Option<&'a ObservedScope>),
+    /// A child of an observed element, not yet matched to its own scope.
+    ChildOf(&'a ObservedScope),
 }
 
 pub trait Capture {
@@ -212,7 +228,8 @@ impl UiaCapture {
         count: &mut usize,
         ancestor: Option<&ElementIdentity>,
     ) -> Result<Observation, String> {
-        self.visit(a, element, depth, deadline, cancel, count, ancestor)
+        let reach = Reach::Levels(depth);
+        self.visit(a, element, reach, deadline, cancel, count, ancestor)
             .map_err(String::from)
     }
     /// `WalkError::Unavailable` means `element` itself is gone; the caller, which
@@ -222,7 +239,7 @@ impl UiaCapture {
         &mut self,
         a: &UIAutomation,
         element: UIElement,
-        depth: usize,
+        reach: Reach<'_>,
         deadline: Instant,
         cancel: &AtomicBool,
         count: &mut usize,
@@ -283,9 +300,16 @@ impl UiaCapture {
         if properties.get_handle() != 0 {
             self.elements.insert(properties.identity(), element.clone());
         }
-        let (observed_children, gap) = if depth == 0 {
-            (None, MembershipGap::None)
-        } else {
+        let scope = match reach {
+            Reach::ChildOf(parent) => Reach::Observed(parent.child(&properties)),
+            other => other,
+        };
+        let child_reach = match scope {
+            Reach::Levels(0) | Reach::Observed(None) => None,
+            Reach::Levels(levels) => Some(Reach::Levels(levels - 1)),
+            Reach::Observed(Some(scope)) | Reach::ChildOf(scope) => Some(Reach::ChildOf(scope)),
+        };
+        let (observed_children, gap) = if let Some(child_reach) = child_reach {
             self.diagnostic_ancestry.push(format!(
                 "name={:?} control_type={:?} native_handle={} runtime_id={:?}",
                 properties.get_name(),
@@ -314,7 +338,7 @@ impl UiaCapture {
                     self.visit(
                         a,
                         child,
-                        depth - 1,
+                        child_reach,
                         deadline,
                         cancel,
                         count,
@@ -344,6 +368,8 @@ impl UiaCapture {
                 MembershipGap::Truncated => self.truncated += 1,
             }
             (Some(children.observations), children.gap)
+        } else {
+            (None, MembershipGap::None)
         };
         check(deadline, cancel)?;
         Ok(Observation {
@@ -456,23 +482,26 @@ impl Capture for UiaCapture {
         self.probe = probe::Collisions::default();
         self.skipped = 0;
         self.truncated = 0;
-        let result = self.walk(
-            &a,
-            root,
-            match request.kind {
-                CaptureKind::Properties => 0,
-                CaptureKind::Children => 1,
-                CaptureKind::Subtree => 256,
-            },
-            request.deadline,
-            cancel,
-            &mut count,
-            request
-                .target
-                .as_ref()
-                .and_then(|p| p.identity().ancestor)
-                .as_deref(),
-        );
+        let result = self
+            .visit(
+                &a,
+                root,
+                match request.kind {
+                    CaptureKind::Properties => Reach::Levels(0),
+                    CaptureKind::Children => Reach::Levels(1),
+                    CaptureKind::Observed => Reach::Observed(request.observed.as_ref()),
+                    CaptureKind::Subtree => Reach::Levels(256),
+                },
+                request.deadline,
+                cancel,
+                &mut count,
+                request
+                    .target
+                    .as_ref()
+                    .and_then(|p| p.identity().ancestor)
+                    .as_deref(),
+            )
+            .map_err(String::from);
         log::debug!(
             "tree_capture kind={:?} nodes={} elapsed_us={} success={} skipped={} truncated={}",
             request.kind,
@@ -514,6 +543,7 @@ pub(crate) fn capture_legacy(
             .unwrap_or_default(),
         target: root,
         kind: CaptureKind::Children,
+        observed: None,
         deadline: Instant::now() + Duration::from_secs(120),
     };
     let result = (|| {
