@@ -5179,7 +5179,6 @@ dependencies = [
  "uitree",
  "wgpu",
  "windows 0.61.3",
- "winevent-monitor",
  "xmlutil",
 ]
 

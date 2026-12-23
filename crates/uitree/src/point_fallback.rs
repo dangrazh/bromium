@@ -122,6 +122,7 @@ mod tests {
         children: Vec<Observation>,
     ) -> Observation {
         Observation {
+            gap: crate::MembershipGap::None,
             properties: SaveUIElement::fixture(id, name, kind)
                 .with_handle(handle)
                 .with_rectangle(rect.0, rect.1, rect.2, rect.3),

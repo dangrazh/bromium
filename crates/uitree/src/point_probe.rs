@@ -622,6 +622,7 @@ mod tests {
     use super::*;
     fn node(id: i32, children: Option<Vec<Observation>>) -> Observation {
         Observation {
+            gap: crate::MembershipGap::None,
             properties: SaveUIElement::fixture(id, "Control", "Pane"),
             children,
         }
@@ -629,6 +630,7 @@ mod tests {
     #[test]
     fn point_popup_missing_from_enumeration_is_preserved_as_partial() {
         let popup = Observation {
+            gap: crate::MembershipGap::None,
             properties: SaveUIElement::fixture(705, "Popup", "Window"),
             children: Some(vec![node(114, None)]),
         };
@@ -679,6 +681,7 @@ mod tests {
     #[test]
     fn spine_preserves_ambiguous_and_identity_less_siblings_without_descending() {
         let missing = Observation {
+            gap: crate::MembershipGap::None,
             properties: SaveUIElement::default(),
             children: None,
         };

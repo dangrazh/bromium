@@ -1,7 +1,10 @@
 //! Bounded-scope acquisition. COM objects stay on the capture worker.
-use crate::{ElementIdentity, Observation, SaveUIElement, UITree, UITreeError};
+use crate::{ElementIdentity, MembershipGap, Observation, SaveUIElement, UITree, UITreeError};
+#[path = "capture_children.rs"]
+mod membership;
 #[path = "capture_probe.rs"]
 mod probe;
+use membership::{Enumeration, WalkError, collect_children, provider_error};
 use std::{
     collections::HashMap,
     sync::{
@@ -49,6 +52,9 @@ pub struct UiaCapture {
     probe: probe::Collisions<UIElement>,
     diagnostic_ancestry: Vec<String>,
     point_evidence: Option<PointEvidence>,
+    /// Per-capture totals for the `tree_capture` record.
+    skipped: usize,
+    truncated: usize,
 }
 
 /// Existing capture reads retained only for the current point-parent enumeration.
@@ -176,7 +182,11 @@ impl UiaCapture {
                 return Err("Target occurrence ancestry changed".into());
             }
             let children = children(a, &element, request.deadline, cancel)?;
+            if let Some(error) = children.broken {
+                return Err(error);
+            }
             let mut matches = children
+                .items
                 .into_iter()
                 .filter(|e| expected.matches_provider(e));
             element = matches
@@ -202,10 +212,28 @@ impl UiaCapture {
         count: &mut usize,
         ancestor: Option<&ElementIdentity>,
     ) -> Result<Observation, String> {
+        self.visit(a, element, depth, deadline, cancel, count, ancestor)
+            .map_err(String::from)
+    }
+    /// `WalkError::Unavailable` means `element` itself is gone; the caller, which
+    /// enumerated it, decides. Unavailable descendants are handled here.
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        &mut self,
+        a: &UIAutomation,
+        element: UIElement,
+        depth: usize,
+        deadline: Instant,
+        cancel: &AtomicBool,
+        count: &mut usize,
+        ancestor: Option<&ElementIdentity>,
+    ) -> Result<Observation, WalkError> {
         check(deadline, cancel)?;
         *count += 1;
         if *count > 100_000 {
-            return Err("Capture node limit exceeded; coverage incomplete".into());
+            return Err("Capture node limit exceeded; coverage incomplete"
+                .to_owned()
+                .into());
         }
         let original_id = if log::log_enabled!(log::Level::Debug) {
             Some(element.get_runtime_id())
@@ -214,7 +242,7 @@ impl UiaCapture {
         };
         let cached = element
             .build_updated_cache(&cache_request(a)?)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| provider_error("BuildUpdatedCache", e))?;
         let cached_id = log::log_enabled!(log::Level::Debug).then(|| cached.get_runtime_id());
         if cached_id
             .as_ref()
@@ -235,7 +263,8 @@ impl UiaCapture {
                 element.get_runtime_id()
             );
         }
-        let mut properties = SaveUIElement::from_cache(&cached).map_err(|e| e.to_string())?;
+        let mut properties = SaveUIElement::from_cache(&cached)
+            .map_err(|e| provider_error("read cached properties", e))?;
         properties.qualify(ancestor);
         if let Some(evidence) = &mut self.point_evidence {
             evidence.record(|| format!(
@@ -254,8 +283,8 @@ impl UiaCapture {
         if properties.get_handle() != 0 {
             self.elements.insert(properties.identity(), element.clone());
         }
-        let observed_children = if depth == 0 {
-            None
+        let (observed_children, gap) = if depth == 0 {
+            (None, MembershipGap::None)
         } else {
             self.diagnostic_ancestry.push(format!(
                 "name={:?} control_type={:?} native_handle={} runtime_id={:?}",
@@ -264,17 +293,25 @@ impl UiaCapture {
                 properties.get_handle(),
                 properties.get_runtime_id()
             ));
-            let result = (|| -> Result<Vec<Observation>, String> {
-                let mut observations = Vec::new();
-                for child in children(a, &element, deadline, cancel)? {
+            let result = collect_children(
+                || children(a, &element, deadline, cancel),
+                |child| {
+                    let runtime_id = child.get_runtime_id().ok()?;
+                    let handle = child.get_native_window_handle().ok()?.into();
+                    Some((runtime_id, handle))
+                },
+                |child| {
                     // Test ownership before caching properties or descending into the provider.
                     // A failed ownership lookup must not publish excluded contents as valid.
                     if let Some(process) = self.excluded_process
-                        && child.get_process_id().map_err(|e| e.to_string())? == process
+                        && child
+                            .get_process_id()
+                            .map_err(|e| provider_error("CurrentProcessId", e))?
+                            == process
                     {
-                        continue;
+                        return Ok(None);
                     }
-                    observations.push(self.walk(
+                    self.visit(
                         a,
                         child,
                         depth - 1,
@@ -282,17 +319,37 @@ impl UiaCapture {
                         cancel,
                         count,
                         context.as_ref(),
-                    )?);
-                }
-                Ok(observations)
-            })();
+                    )
+                    .map(Some)
+                },
+                || {
+                    element
+                        .build_updated_cache(&cache_request(a)?)
+                        .map(|_| ())
+                        .map_err(|e| provider_error("BuildUpdatedCache", e))
+                },
+            );
             self.diagnostic_ancestry.pop();
-            Some(result?)
+            let children = result?;
+            for error in &children.omitted {
+                log::debug!(
+                    "tree_children_unavailable parent={:?} gap={:?} error={error:?}",
+                    properties.identity(),
+                    children.gap
+                );
+            }
+            match children.gap {
+                MembershipGap::None => {}
+                MembershipGap::Skipped => self.skipped += children.omitted.len(),
+                MembershipGap::Truncated => self.truncated += 1,
+            }
+            (Some(children.observations), children.gap)
         };
         check(deadline, cancel)?;
         Ok(Observation {
             properties,
             children: observed_children,
+            gap,
         })
     }
 }
@@ -325,32 +382,49 @@ pub(crate) fn cache_request(a: &UIAutomation) -> Result<UICacheRequest, String> 
     Ok(cache)
 }
 
+/// Lists control-view children. An element that vanishes midway ends the list
+/// early (`broken`): its next sibling can no longer be asked for.
 fn children(
     a: &UIAutomation,
     element: &UIElement,
     deadline: Instant,
     cancel: &AtomicBool,
-) -> Result<Vec<UIElement>, String> {
+) -> Result<Enumeration<UIElement>, WalkError> {
     // Control-view traversal may skip intermediate raw-view elements. Do not use
     // FindAll(Children, control-condition), which has different ancestry semantics.
     let walker = a.get_control_view_walker().map_err(|e| e.to_string())?;
-    let mut result = Vec::new();
+    let mut items = Vec::new();
+    let mut operation = "GetFirstChildElement";
     let mut next = walker.get_first_child(element);
     loop {
         check(deadline, cancel)?;
         match next {
             Ok(child) => {
-                if result.len() == 10_000 {
-                    return Err("Sibling limit exceeded".into());
+                if items.len() == 10_000 {
+                    return Err("Sibling limit exceeded".to_owned().into());
                 }
+                operation = "GetNextSiblingElement";
                 next = walker.get_next_sibling(&child);
-                result.push(child);
+                items.push(child);
             }
             // windows-core 0.61 Type::from_abi maps a successful null interface
             // (no child/sibling) to Error::empty(), whose HRESULT is S_OK.
             // Actual failing HRESULTs, including E_POINTER, remain errors.
-            Err(e) if e.code() == 0 => return Ok(result),
-            Err(e) => return Err(e.to_string()),
+            Err(e) if e.code() == 0 => {
+                return Ok(Enumeration {
+                    items,
+                    broken: None,
+                });
+            }
+            Err(e) => {
+                return match provider_error(operation, e) {
+                    WalkError::Unavailable(error) => Ok(Enumeration {
+                        items,
+                        broken: Some(error),
+                    }),
+                    failed => Err(failed),
+                };
+            }
         }
     }
 }
@@ -380,6 +454,8 @@ impl Capture for UiaCapture {
         let root = self.resolve(&a, request, cancel)?;
         let mut count = 0;
         self.probe = probe::Collisions::default();
+        self.skipped = 0;
+        self.truncated = 0;
         let result = self.walk(
             &a,
             root,
@@ -398,11 +474,13 @@ impl Capture for UiaCapture {
                 .as_deref(),
         );
         log::debug!(
-            "tree_capture kind={:?} nodes={} elapsed_us={} success={}",
+            "tree_capture kind={:?} nodes={} elapsed_us={} success={} skipped={} truncated={}",
             request.kind,
             count,
             started.elapsed().as_micros(),
-            result.is_ok()
+            result.is_ok(),
+            self.skipped,
+            self.truncated
         );
         if let Some((id, first, second)) = self.probe.take_pair() {
             log::debug!(

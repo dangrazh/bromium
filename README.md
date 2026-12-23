@@ -40,6 +40,12 @@ invalidation requires a new lookup rather than retargeting a retry.
 Queries validate relevant coverage within a deadline. If coverage remains stale,
 they raise `bromium.StaleTreeError(TimeoutError)` with `reason`, `scope`,
 `revision`, and `coverage`. Stale coverage is not a definitive no-match.
+A region that repeatedly cannot be read is retried less and less often in the
+background (up to once a minute). Queries that need it, and explicit refreshes,
+do not wait for that delay.
+Elements that disappear while a window is being read are re-checked once and then
+left out, without failing the rest of the window. `driver.tree_status` counts the
+affected parents as `incomplete`; locators below them are not reported as unique.
 An undelivered provider event can remain undetected until age validation; this
 is not an instantaneous, atomic view of every application.
 
@@ -152,11 +158,10 @@ To produce a wheel instead of installing into the active virtual environment:
 maturin build --release --manifest-path crates/bromium/Cargo.toml --out target/wheels
 ```
 
-Run UI Explore with both package and binary specified (the package also contains
-a `start_screen` binary):
+Run UI Explore:
 
 ```powershell
-cargo run -p uiexplore --bin uiexplore --release
+cargo run -p uiexplore --release
 ```
 
 UI Explore loads and repairs the tree in the background. Desktop access is

@@ -9,11 +9,25 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, atomic::AtomicBool, mpsc::Sender};
 use std::time::Instant;
 
+/// What a capture could not read about an element's enumerated children.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MembershipGap {
+    #[default]
+    None,
+    /// Enumeration finished, but the provider reported some listed children as
+    /// unavailable, twice. They are omitted; the listed children are usable.
+    Skipped,
+    /// Enumeration itself broke off. Further siblings may exist, so the
+    /// membership stays unobserved.
+    Truncated,
+}
+
 /// Owned observation. None means children were not enumerated, not an empty list.
 #[derive(Clone, Debug)]
 pub struct Observation {
     pub properties: SaveUIElement,
     pub children: Option<Vec<Observation>>,
+    pub gap: MembershipGap,
 }
 impl Observation {
     pub(crate) fn qualify(&mut self, ancestor: Option<&crate::ElementIdentity>) {
@@ -46,8 +60,11 @@ pub struct UITree {
     initialized: bool,
     runtime_indices: HashMap<Vec<i32>, Vec<usize>>,
     point_locator: Option<usize>,
-    /// Parent links observed upward from a point hit, not enumerated membership.
+    /// Nodes whose listed children are not certified complete: parent links seen
+    /// upward from a point hit, or children the provider could not deliver.
     partial_membership: HashSet<usize>,
+    /// Subset of `partial_membership` whose last enumeration broke off.
+    truncated: HashSet<usize>,
 }
 
 impl UITree {
@@ -66,6 +83,7 @@ impl UITree {
             runtime_indices: HashMap::new(),
             point_locator: None,
             partial_membership: HashSet::new(),
+            truncated: HashSet::new(),
         }
     }
 
@@ -176,6 +194,13 @@ impl UITree {
     }
     pub fn observation(&self, index: usize) -> Observation {
         Observation {
+            gap: if self.truncated.contains(&index) {
+                MembershipGap::Truncated
+            } else if self.partial_membership.contains(&index) {
+                MembershipGap::Skipped
+            } else {
+                MembershipGap::None
+            },
             properties: self.tree.node(index).data.clone(),
             children: self
                 .coverage
@@ -253,27 +278,38 @@ impl UITree {
     pub(crate) fn discover_window(&mut self, properties: SaveUIElement) -> Result<usize, String> {
         let identity = properties.identity();
         let coverage = self.coverage.get(&0).cloned();
+        let partial = self.partial_membership.contains(&0);
+        let truncated = self.truncated.contains(&0);
         let mut children: Vec<_> = self
             .children(0)
             .iter()
             .map(|&id| Observation {
+                gap: crate::MembershipGap::None,
                 properties: self.node(id).1.clone(),
                 children: None,
             })
             .collect();
         children.push(Observation {
+            gap: crate::MembershipGap::None,
             properties,
             children: None,
         });
         self.commit(
             0,
             Observation {
+                gap: crate::MembershipGap::None,
                 properties: self.node(0).1.clone(),
                 children: Some(children),
             },
         )?;
         if let Some(coverage) = coverage {
             self.coverage.insert(0, coverage);
+        }
+        if partial {
+            self.partial_membership.insert(0);
+        }
+        if truncated {
+            self.truncated.insert(0);
         }
         self.index_for_identity(&identity)
             .ok_or_else(|| "Discovered window not published".into())
@@ -400,14 +436,24 @@ impl UITree {
     fn merge(&mut self, index: usize, observation: Observation) -> Result<(), String> {
         self.tree.node_mut(index).data = observation.properties;
         let complete = observation.children.is_some();
+        let truncated = complete && observation.gap == MembershipGap::Truncated;
         if complete {
             self.partial_membership.remove(&index);
+            self.truncated.remove(&index);
+            if observation.gap != MembershipGap::None {
+                self.partial_membership.insert(index);
+            }
+            if truncated {
+                self.truncated.insert(index);
+            }
         }
         let previous = self
             .coverage
             .get(&index)
             .is_some_and(|c| c.children_observed);
-        let children_observed_at = if complete {
+        let children_observed_at = if truncated {
+            None
+        } else if complete {
             Some(Instant::now())
         } else {
             self.coverage
@@ -417,7 +463,7 @@ impl UITree {
         self.coverage.insert(
             index,
             Coverage {
-                children_observed: complete || previous,
+                children_observed: !truncated && (complete || previous),
                 observed_at: Instant::now(),
                 children_observed_at,
             },
@@ -425,8 +471,17 @@ impl UITree {
         if let Some(children) = observation.children {
             let wanted: HashSet<crate::ElementIdentity> =
                 children.iter().map(|c| c.properties.identity()).collect();
+            let mut retained = Vec::new();
             for old in self.children(index).to_vec() {
-                if !wanted.contains(&self.tree.node(old).data.identity()) {
+                let identity = self.tree.node(old).data.identity();
+                if wanted.contains(&identity) {
+                    continue;
+                }
+                // Absence from a broken-off enumeration is not evidence of removal.
+                // Snapshot-only children get fresh tokens, so they would accumulate.
+                if truncated && identity.is_resolvable() {
+                    retained.push(old);
+                } else {
                     self.remove_branch(old)?;
                 }
             }
@@ -450,12 +505,14 @@ impl UITree {
                 self.merge(child_index, child)?;
                 order.push(child_index);
             }
+            order.extend(retained);
             self.tree.node_mut(index).children = order;
         }
         Ok(())
     }
     fn remove_branch(&mut self, index: usize) -> Result<(), String> {
         self.partial_membership.remove(&index);
+        self.truncated.remove(&index);
         for child in self.children(index).to_vec() {
             self.remove_branch(child)?;
         }
@@ -569,7 +626,7 @@ impl UITree {
         let complete: HashSet<_> = self
             .coverage
             .iter()
-            .filter(|(_, c)| c.children_observed)
+            .filter(|(i, c)| c.children_observed && !self.partial_membership.contains(i))
             .map(|(&i, _)| self.node(i).1.identity().key())
             .collect();
         let snapshot_complete = self.point_locator.is_none() && self.has_complete_subtree(0);
@@ -643,6 +700,14 @@ impl UITree {
         }
         Ok(())
     }
+    /// Nodes whose enumeration broke off and must be repeated.
+    pub(crate) fn truncated_nodes(&self) -> Vec<usize> {
+        self.truncated.iter().copied().collect()
+    }
+    /// Number of nodes with uncertified membership.
+    pub(crate) fn partial_count(&self) -> usize {
+        self.partial_membership.len()
+    }
     fn has_partial_ancestor(&self, mut index: usize) -> bool {
         loop {
             if self.partial_membership.contains(&index) {
@@ -656,6 +721,7 @@ impl UITree {
     }
     pub(crate) fn has_complete_subtree(&self, index: usize) -> bool {
         self.coverage(index).is_some_and(|c| c.children_observed)
+            && !self.partial_membership.contains(&index)
             && self
                 .children(index)
                 .iter()
@@ -688,38 +754,6 @@ impl UITree {
     pub fn get_elements_by_xpath(&self, xpath: &str) -> Option<Vec<&SaveUIElement>> {
         let result = self.query(xpath).ok()?;
         (!result.is_empty()).then_some(result)
-    }
-    pub fn append_or_replace_subtree(
-        &mut self,
-        parent: usize,
-        subtree: UITree,
-    ) -> Result<usize, String> {
-        if !subtree.initialized || !self.tree.has_node(parent) {
-            return Err("Invalid subtree/parent".into());
-        }
-        let mut observation = subtree.observation(0);
-        observation.qualify(self.node(parent).1.child_context().as_ref());
-        if let Some(existing) = self.index_for_identity(&observation.properties.identity()) {
-            if self.tree.node(existing).parent != parent {
-                return Err("Subtree parent mismatch".into());
-            }
-            self.commit(existing, observation)?;
-            Ok(existing)
-        } else {
-            if !self.coverage(parent).is_some_and(|c| c.children_observed) {
-                return Err("Parent membership not observed".into());
-            }
-            let id = observation.properties.identity();
-            let mut parent_obs = self.observation(parent);
-            parent_obs
-                .children
-                .as_mut()
-                .ok_or("Missing parent children")?
-                .push(observation);
-            self.commit(parent, parent_obs)?;
-            self.index_for_identity(&id)
-                .ok_or("Missing inserted subtree".into())
-        }
     }
 }
 
@@ -769,9 +803,74 @@ mod tests {
             "session identity leaked: {xpath}"
         );
     }
+    fn with_gap(mut observation: Observation, gap: MembershipGap) -> Observation {
+        observation.gap = gap;
+        observation
+    }
+    #[test]
+    fn skipped_child_leaves_siblings_usable_but_membership_uncertified() {
+        let leaf = |id| obs(id, "Row", Some(vec![]));
+        let mut tree =
+            UITree::from_observation(obs(1, "Desktop", Some(vec![leaf(2), leaf(3)]))).unwrap();
+        assert!(tree.has_complete_subtree(0));
+        let gap = with_gap(
+            obs(1, "Desktop", Some(vec![leaf(3)])),
+            MembershipGap::Skipped,
+        );
+        tree.commit(0, gap).unwrap();
+        assert!(tree.index_for_id(&[42, 2]).is_none());
+        assert!(tree.coverage(0).unwrap().children_observed);
+        assert!(!tree.has_complete_subtree(0));
+        assert!(tree.truncated_nodes().is_empty());
+        assert_eq!(tree.observation(0).gap, MembershipGap::Skipped);
+        let row = tree.index_for_id(&[42, 3]).unwrap();
+        assert!(
+            !tree
+                .get_reusable_locator(row, false)
+                .unwrap()
+                .snapshot_unique
+        );
+        tree.commit(0, obs(1, "Desktop", Some(vec![leaf(3)])))
+            .unwrap();
+        assert!(tree.has_complete_subtree(0));
+        assert_eq!(tree.partial_count(), 0);
+    }
+    #[test]
+    fn truncated_enumeration_keeps_known_children_but_stays_unobserved() {
+        let leaf = |id| obs(id, "Row", Some(vec![]));
+        let mut tree =
+            UITree::from_observation(obs(1, "Desktop", Some(vec![leaf(2), leaf(3)]))).unwrap();
+        let kept = tree.index_for_id(&[42, 3]).unwrap();
+        for _ in 0..3 {
+            let missing_id = Observation {
+                gap: MembershipGap::None,
+                properties: SaveUIElement::default(),
+                children: Some(vec![]),
+            };
+            let gap = with_gap(
+                obs(1, "Desktop", Some(vec![leaf(4), missing_id])),
+                MembershipGap::Truncated,
+            );
+            tree.commit(0, gap).unwrap();
+        }
+        assert_eq!(tree.index_for_id(&[42, 3]), Some(kept));
+        assert_eq!(
+            tree.children(0).len(),
+            4,
+            "snapshot-only children must not accumulate"
+        );
+        assert!(!tree.coverage(0).unwrap().children_observed);
+        assert_eq!(tree.truncated_nodes(), [0]);
+        tree.commit(0, obs(1, "Desktop", Some(vec![leaf(4)])))
+            .unwrap();
+        assert!(tree.index_for_id(&[42, 3]).is_none());
+        assert!(tree.truncated_nodes().is_empty());
+        assert!(tree.has_complete_subtree(0));
+    }
     #[test]
     fn office_identity_less_sibling_does_not_block_healthy_control() {
         let missing = Observation {
+            gap: crate::MembershipGap::None,
             properties: SaveUIElement::default(),
             children: Some(vec![]),
         };
@@ -831,6 +930,7 @@ mod tests {
     #[test]
     fn scoped_locator_marks_partial_candidate_and_falls_back_on_duplicates() {
         let window = Observation {
+            gap: crate::MembershipGap::None,
             properties: SaveUIElement::fixture(2, "Notepad", "Window"),
             children: Some(vec![
                 obs(3, "Settings", Some(vec![])),
@@ -875,6 +975,7 @@ mod tests {
     }
     fn obs(id: i32, name: &str, children: Option<Vec<Observation>>) -> Observation {
         Observation {
+            gap: crate::MembershipGap::None,
             properties: SaveUIElement::fixture(id, name, if id == 1 { "Pane" } else { "Button" }),
             children,
         }
@@ -923,6 +1024,7 @@ mod tests {
     fn popup_alias_preserves_both_branches_locators_and_input_lifetime() {
         fn pane(name: &str, handle: isize, child: Observation) -> Observation {
             Observation {
+                gap: crate::MembershipGap::None,
                 properties: SaveUIElement::fixture(3, name, "Pane").with_handle(handle),
                 children: Some(vec![child]),
             }
@@ -930,6 +1032,7 @@ mod tests {
         let input = pane("", 0xA0F58, obs(5, "Settings", Some(vec![])));
         let popup = pane("PopupHost", 0x6010E, obs(4, "Popup", Some(vec![])));
         let window = |panes| Observation {
+            gap: crate::MembershipGap::None,
             properties: SaveUIElement::fixture(2, "Notepad", "Window").with_handle(525558),
             children: Some(panes),
         };
@@ -975,6 +1078,7 @@ mod tests {
             t.commit(
                 input_index,
                 Observation {
+                    gap: crate::MembershipGap::None,
                     properties: input.properties.clone(),
                     children: None,
                 },
@@ -1010,6 +1114,7 @@ mod tests {
     fn context_menu_occurrences_survive_narrow_updates_and_independent_removal() {
         fn host(handle: isize) -> Observation {
             Observation {
+                gap: crate::MembershipGap::None,
                 properties: SaveUIElement::fixture(10, "PopupHost", "Pane").with_handle(handle),
                 children: Some(vec![obs(
                     393,
@@ -1080,6 +1185,7 @@ mod tests {
             )
         };
         let table = |rows| Observation {
+            gap: crate::MembershipGap::None,
             properties: SaveUIElement::fixture(329604, "Table View", "Table").with_handle(329604),
             children: Some(vec![obs(-1174428, "Today", Some(rows))]),
         };

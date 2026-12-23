@@ -312,9 +312,11 @@ mod tests {
     #[test]
     fn host_scan_includes_named_controls_without_menu_filter_and_preserves_tree() {
         let tree = UITree::from_observation(crate::Observation {
+            gap: crate::MembershipGap::None,
             properties: crate::SaveUIElement::fixture(1, "window", "Window")
                 .with_rectangle(0, 0, 100, 100),
             children: Some(vec![crate::Observation {
+                gap: crate::MembershipGap::None,
                 properties: crate::SaveUIElement::fixture(2, "Suche", "ComboBox")
                     .with_rectangle(0, 0, 100, 100),
                 children: None,
@@ -352,6 +354,7 @@ mod tests {
     #[test]
     fn candidate_scan_is_window_scoped_bounded_and_read_only() {
         let node = |id, kind, children| crate::Observation {
+            gap: crate::MembershipGap::None,
             properties: crate::SaveUIElement::fixture(id, "item", kind)
                 .with_rectangle(0, 0, 100, 100),
             children: Some(children),

@@ -500,6 +500,7 @@ mod tests {
         children: Vec<Observation>,
     ) -> Observation {
         Observation {
+            gap: crate::MembershipGap::None,
             properties: SaveUIElement::fixture(id, name, kind)
                 .with_handle(handle)
                 .with_rectangle(0, 0, 100, 100),
@@ -533,6 +534,7 @@ mod tests {
                     vec![node(4, "Settings", "Button", 0, vec![])],
                 ),
                 Observation {
+                    gap: crate::MembershipGap::None,
                     properties: SaveUIElement::default(),
                     children: None,
                 },
@@ -920,14 +922,17 @@ mod tests {
     #[test]
     fn popup_native_root_can_be_nested_beneath_application_in_uia() {
         let popup = Observation {
+            gap: crate::MembershipGap::None,
             properties: SaveUIElement::fixture(3, "PopupHost", "Pane").with_handle(333),
             children: Some(vec![]),
         };
         let app = Observation {
+            gap: crate::MembershipGap::None,
             properties: SaveUIElement::fixture(2, "Notepad", "Window").with_handle(222),
             children: Some(vec![popup]),
         };
         let tree = UITree::from_observation(Observation {
+            gap: crate::MembershipGap::None,
             properties: SaveUIElement::fixture(1, "Desktop", "Pane"),
             children: Some(vec![app]),
         })

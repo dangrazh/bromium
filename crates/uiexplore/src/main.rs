@@ -172,18 +172,3 @@ fn get_screen_scale_factor() -> f32 {
         scale
     }
 }
-
-#[allow(dead_code)]
-fn launch_start_screen() -> Option<u32> {
-    match std::process::Command::new("start_screen.exe").spawn() {
-        Ok(child) => {
-            let pid = child.id();
-            println!("Start Screen successfully launched (pid={})", pid);
-            Some(pid)
-        }
-        Err(_) => {
-            println!("Failed to launch Start Screen");
-            None
-        }
-    }
-}

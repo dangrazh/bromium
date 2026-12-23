@@ -115,6 +115,7 @@ impl Capture {
             let mut properties = SaveUIElement::from_cache(&cached).map_err(|e| e.to_string())?;
             properties.qualify(Some(parent_id));
             observations.push(Observation {
+                gap: crate::MembershipGap::None,
                 properties,
                 children: None,
             });
@@ -136,6 +137,7 @@ impl Capture {
         }
         Ok(Self {
             parent: Observation {
+                gap: crate::MembershipGap::None,
                 properties,
                 children: Some(observations),
             },

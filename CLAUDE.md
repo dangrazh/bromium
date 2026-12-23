@@ -50,19 +50,17 @@ bromium (cdylib+rlib, PyO3)               ─┬─> uitree ─┬─> xmlutil
                                            │           └─> bromium-common
                                            ├─> screen-capture
                                            └─> bromium-common
-uiexplore (bins: uiexplore, start_screen) ─┬─> uitree
+uiexplore (bin)                           ─┬─> uitree
                                            ├─> xmlutil
                                            └─> bromium-common
 ```
-
-(`uiexplore` also declares `winevent-monitor` but no longer uses it; desktop events reach it through `uitree`.)
 
 - **`bromium-common`** — shared primitives: `get_ui_automation_instance()` (the single `UIAutomation` entry point), `RuntimeIdFilter`, `execute_with_timeout`, `format_runtime_id` / `format_runtime_id_dotted` (canonical `"1-2-3"` formatting, `"0-0-0-0"` for empty), `rectangle`.
 - **`uitree`** — owns the cached UI tree: capture, event-driven invalidation and repair, queries, and coordinate lookup. Both products go through its `TreeService`.
 - **`xmlutil`** — XML serialization, XPath evaluation (`xee-xpath` + `xot`/`roxmltree`), and XPath *generation* from a runtime ID.
 - **`screen-capture`** — standalone Win32 screenshot/monitor/window/video capture library.
 - **`winevent-monitor`** — polling wrapper over `win_event_hook`; `check_for_events()` drains queued WinEvents. Used by `TreeService`'s event thread to invalidate regions.
-- **`uiexplore`** — the GUI. The window opens immediately on an empty tree and fills in as `TreeService` publishes. The splash screen (`bin/start_screen.rs`, `signal_file`, `launch_start_screen`) still exists but nothing launches it.
+- **`uiexplore`** — the GUI. The window opens immediately on an empty tree and fills in as `TreeService` publishes.
 
 ## Core architecture
 
@@ -78,10 +76,12 @@ Each `WinDriver` and the UI Explore app holds a `TreeService`. Clones share one 
 Rules that keep it correct:
 
 - Mark regions through `invalidate*` / `request_*` (internally `mark`), choosing the narrowest `CaptureKind`: `Properties`, `Children` or `Subtree`. A desktop-root request is always reduced to `Children`; never walk the whole desktop as one subtree.
-- `mark` coalesces events for 20 ms, and failed repairs are retried after 1 s. Each repair is tagged with an epoch, so events that arrive during a capture leave the region dirty.
+- `mark` coalesces events for 20 ms. Each repair is tagged with an epoch, so events that arrive during a capture leave the region dirty.
 - Startup captures top-level windows only. Descendants stay *unobserved* until a query or GUI expansion needs them. `Observation.children == None` means "not enumerated", which is different from an empty list.
 - Queries expire coverage by age: desktop membership after 2 s, queried windows after 30 s.
+- Failed repairs back off per region: 1, 2, 4 … 60 s in the background, at most 5 s while a query or expanded GUI branch needs the region. A new query retries within 1 s of the last failure; explicit refreshes (`refresh`, `request_region`) retry at once and reset the count, so never call them per frame (`request_children` is safe). Events never shorten a backoff.
 - Never hold the state lock across a provider call.
+- An element that vanishes mid-capture (`UIA_E_ELEMENTNOTAVAILABLE`) must not fail the whole capture. `capture_children.rs` lists the parent's children once more, then records a `MembershipGap`: `Skipped` (usable, but locators there are not certified unique) or `Truncated` (stays unobserved; only that node is retried). Other errors still abort. Windows describes this code as "An event was unable to invoke any of the subscribers".
 
 ### Reads are deadline-bound and fail closed
 

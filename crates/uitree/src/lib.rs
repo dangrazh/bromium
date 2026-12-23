@@ -30,7 +30,7 @@ pub use point::{
 
 mod uiexplore_xml;
 pub use uiexplore_xml::{
-    Coverage, Observation, UITree, get_all_elements_par_xml, get_all_elements_xml,
+    Coverage, MembershipGap, Observation, UITree, get_all_elements_par_xml, get_all_elements_xml,
 };
 
 /// Deprecated: use `UITree` directly.

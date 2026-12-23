@@ -15,7 +15,6 @@ windows.workspace = true
 
 bromium-common = { path = "../bromium-common" }
 uitree = { path = "../uitree" }
-winevent-monitor = { path = "../winevent-monitor" }
 xmlutil = { path = "../xmlutil" }
 
 egui = "0.32.0"

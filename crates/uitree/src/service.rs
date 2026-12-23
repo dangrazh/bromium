@@ -5,7 +5,7 @@ use crate::{
     capture::{Capture, CaptureKind, CaptureRequest, UiaCapture},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -50,6 +50,39 @@ struct Dirty {
     retry_at: Instant,
     queued_at: Instant,
     error: Option<String>,
+    /// Consecutive failures, and when the last one ended.
+    failures: u32,
+    failed_at: Option<Instant>,
+}
+impl Dirty {
+    fn fail(&mut self, error: String, waited_for: bool) {
+        let now = Instant::now();
+        self.error = Some(error);
+        self.failures = self.failures.saturating_add(1);
+        self.failed_at = Some(now);
+        self.retry_at = now + retry_delay(self.failures, waited_for);
+    }
+    /// Bring a backed-off retry forward to `delay` after the last failure.
+    /// Never postpones, and leaves regions that have not failed alone.
+    fn expedite(&mut self, delay: Duration) {
+        if let Some(failed_at) = self.failed_at {
+            self.retry_at = self.retry_at.min(failed_at + delay);
+        }
+    }
+}
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+/// Longest delay while a query or an expanded GUI branch needs the region.
+const MAX_WAITED_RETRY: Duration = Duration::from_secs(5);
+/// Longest delay for a region nobody is asking for.
+const MAX_BACKGROUND_RETRY: Duration = Duration::from_secs(60);
+fn retry_delay(failures: u32, waited_for: bool) -> Duration {
+    let limit = if waited_for {
+        MAX_WAITED_RETRY
+    } else {
+        MAX_BACKGROUND_RETRY
+    };
+    let doublings = failures.saturating_sub(1).min(16);
+    (FIRST_RETRY * (1 << doublings)).min(limit)
 }
 struct State {
     tree: UITree,
@@ -410,7 +443,7 @@ impl TreeService {
     pub fn status(&self) -> String {
         let s = self.shared.state.lock().unwrap();
         format!(
-            "revision={} dirty={} unobserved={}{}",
+            "revision={} dirty={} unobserved={} incomplete={}{}",
             s.tree.revision(),
             s.dirty.len(),
             s.tree
@@ -421,6 +454,7 @@ impl TreeService {
                     .coverage(e.get_tree_index())
                     .is_some_and(|c| c.children_observed))
                 .count(),
+            s.tree.partial_count(),
             {
                 let errors = region_errors(&s, |_, _| true);
                 if errors.is_empty() {
@@ -446,7 +480,8 @@ impl TreeService {
         }
         self.shared.changed.notify_all();
     }
-    /// Nonblocking GUI request for a selected region. Root requests reconcile membership only.
+    /// Nonblocking, explicit refresh of a region. Root requests reconcile membership only.
+    /// Retries failed captures immediately, so do not call it per frame.
     pub fn request_region(&self, index: usize) {
         self.request_capture(
             index,
@@ -455,18 +490,30 @@ impl TreeService {
             } else {
                 CaptureKind::Subtree
             },
+            retry_now,
         );
     }
     /// Nonblocking, shallow expansion of a GUI branch. Unknown grandchildren remain lazy.
+    /// Repeated per frame while the branch is open, so it only limits the backoff.
     pub fn request_children(&self, index: usize) {
-        self.request_capture(index, CaptureKind::Children);
+        self.request_capture(index, CaptureKind::Children, |s, index| {
+            for (_, d) in related_dirty(s, index) {
+                d.expedite(MAX_WAITED_RETRY);
+            }
+        });
     }
-    fn request_capture(&self, index: usize, kind: CaptureKind) {
+    fn request_capture(
+        &self,
+        index: usize,
+        kind: CaptureKind,
+        bypass_backoff: impl FnOnce(&mut State, usize),
+    ) {
         let mut s = self.shared.state.lock().unwrap();
         if s.tree.get_tree().has_node(index) {
             if !s.dirty.contains_key(&index) {
                 mark(&mut s, index, kind);
             }
+            bypass_backoff(&mut s, index);
         }
         self.shared.changed.notify_all();
     }
@@ -474,8 +521,10 @@ impl TreeService {
         {
             let mut s = self.shared.state.lock().unwrap();
             mark(&mut s, 0, CaptureKind::Children);
+            retry_now(&mut s, 0);
             for window in windows(&s.tree, title) {
                 mark(&mut s, window, CaptureKind::Subtree);
+                retry_now(&mut s, window);
             }
         }
         self.shared.changed.notify_all();
@@ -579,6 +628,7 @@ impl TreeService {
                 }
             }
         }
+        let mut expedited = HashSet::new();
         loop {
             // Recompute dependencies and certify them under the same publication lock.
             let roots = query_roots(&s.tree, title, focus, prefix);
@@ -601,21 +651,31 @@ impl TreeService {
                     }
                 }
             }
-            let pending = !s.tree.is_initialized()
-                || s.dirty
-                    .iter()
-                    .filter(|(id, _)| s.tree.get_tree().has_node(**id))
-                    .any(|(&id, d)| {
-                        id == 0
-                            || s.tree.get_tree().node(id).parent == 0
-                                && d.kind == CaptureKind::Properties
-                            || descendants
-                                && roots.iter().any(|&root| {
-                                    s.tree.is_descendant(id, root) || s.tree.is_descendant(root, id)
-                                })
-                    });
-            if !pending {
+            let blocks = |tree: &UITree, id: usize, d: &Dirty| {
+                id == 0
+                    || tree.get_tree().node(id).parent == 0 && d.kind == CaptureKind::Properties
+                    || descendants
+                        && roots.iter().any(|&root| {
+                            tree.is_descendant(id, root) || tree.is_descendant(root, id)
+                        })
+            };
+            let blocking: Vec<_> = s
+                .dirty
+                .iter()
+                .filter(|&(&id, d)| s.tree.get_tree().has_node(id) && blocks(&s.tree, id, d))
+                .map(|(&id, _)| id)
+                .collect();
+            if s.tree.is_initialized() && blocking.is_empty() {
                 return Ok(s.tree.view(title));
+            }
+            // A new query does not sit out a background backoff. Once per region:
+            // failures during this wait back off again, up to MAX_WAITED_RETRY.
+            for id in blocking {
+                if expedited.insert(id)
+                    && let Some(d) = s.dirty.get_mut(&id)
+                {
+                    d.expedite(FIRST_RETRY);
+                }
             }
             for id in std::iter::once(0).chain(roots.iter().copied()) {
                 s.interest
@@ -628,16 +688,7 @@ impl TreeService {
             if remaining.is_zero() {
                 return Err(StaleTree {
                     reason: {
-                        let errors = region_errors(&s, |id, d| {
-                            id == 0
-                                || s.tree.get_tree().node(id).parent == 0
-                                    && d.kind == CaptureKind::Properties
-                                || descendants
-                                    && roots.iter().any(|&root| {
-                                        s.tree.is_descendant(id, root)
-                                            || s.tree.is_descendant(root, id)
-                                    })
-                        });
+                        let errors = region_errors(&s, |id, d| blocks(&s.tree, id, d));
                         if errors.is_empty() {
                             "query deadline expired".into()
                         } else {
@@ -791,28 +842,80 @@ fn mark(s: &mut State, index: usize, kind: CaptureKind) {
         s.dirty.get_mut(&ancestor).unwrap().epoch = s.epoch;
         return;
     }
-    let kind = s.dirty.get(&index).map_or(kind, |old| old.kind.max(kind));
-    // Fixed coalescing window: later events cannot defer the first event forever
-    // or defeat failure backoff. This is separate from coverage age.
-    let queued_at = s
-        .dirty
-        .get(&index)
-        .map_or_else(Instant::now, |d| d.queued_at);
-    let retry_at = s
-        .dirty
-        .get(&index)
-        .map_or(queued_at + Duration::from_millis(20), |d| d.retry_at);
-    let error = s.dirty.get(&index).and_then(|d| d.error.clone());
+    if let Some(d) = s.dirty.get_mut(&index) {
+        // Fixed coalescing window: later events cannot defer the first event forever
+        // or defeat failure backoff. This is separate from coverage age.
+        d.kind = d.kind.max(kind);
+        d.epoch = s.epoch;
+        return;
+    }
+    let queued_at = Instant::now();
     s.dirty.insert(
         index,
         Dirty {
             kind,
             epoch: s.epoch,
-            retry_at,
+            retry_at: queued_at + Duration::from_millis(20),
             queued_at,
-            error,
+            error: None,
+            failures: 0,
+            failed_at: None,
         },
     );
+}
+/// Dirty regions that must be repaired before `scope` is usable: those inside it,
+/// its ancestors and desktop membership. The desktop itself only depends on itself.
+fn related_dirty(s: &mut State, scope: usize) -> impl Iterator<Item = (usize, &mut Dirty)> {
+    let State { dirty, tree, .. } = s;
+    dirty.iter_mut().filter_map(move |(&id, d)| {
+        (id == 0 || scope != 0 && (tree.is_descendant(id, scope) || tree.is_descendant(scope, id)))
+            .then_some((id, d))
+    })
+}
+/// Explicit user request: forget earlier failures and retry without delay.
+fn retry_now(s: &mut State, scope: usize) {
+    for (_, d) in related_dirty(s, scope) {
+        d.expedite(Duration::ZERO);
+        d.failures = 0;
+    }
+}
+/// Whether a query that is still waiting needs this region.
+fn waited_for(s: &State, id: usize) -> bool {
+    let now = Instant::now();
+    s.interest.iter().any(|(&root, &until)| {
+        until > now
+            && (root == id
+                || root != 0
+                    && id != 0
+                    && (s.tree.is_descendant(id, root) || s.tree.is_descendant(root, id)))
+    })
+}
+/// A broken-off enumeration was published for what it did observe. Repeat only
+/// that node, backing off like a failed repair. `failures` holds the counts from
+/// before the commit cleared the repaired regions.
+fn retry_truncated(s: &mut State, failures: &HashMap<usize, u32>) {
+    for node in s.tree.truncated_nodes() {
+        let queued = s.dirty.iter().any(|(&id, d)| {
+            id == node || d.kind == CaptureKind::Subtree && s.tree.is_descendant(node, id)
+        });
+        if queued {
+            continue;
+        }
+        mark(s, node, CaptureKind::Children);
+        // `mark` moves snapshot-only nodes to their nearest resolvable ancestor.
+        let mut index = node;
+        while index != 0 && !s.dirty.contains_key(&index) {
+            index = s.tree.get_tree().node(index).parent;
+        }
+        let waited_for = waited_for(s, index);
+        if let Some(d) = s.dirty.get_mut(&index) {
+            d.failures = failures.get(&index).copied().unwrap_or(0);
+            d.fail(
+                "capture: element became unavailable while listing its siblings".into(),
+                waited_for,
+            );
+        }
+    }
 }
 fn region_errors(s: &State, relevant: impl Fn(usize, &Dirty) -> bool) -> Vec<String> {
     let mut errors: Vec<_> = s
@@ -873,16 +976,7 @@ fn run<C: Capture>(shared: Arc<Shared>, mut capture: C) {
                 .dirty
                 .iter()
                 .filter(|(_, d)| d.retry_at <= Instant::now())
-                .min_by_key(|(i, d)| {
-                    let relevant = s.interest.keys().any(|&root| {
-                        root == **i
-                            || root != 0
-                                && **i != 0
-                                && (s.tree.is_descendant(**i, root)
-                                    || s.tree.is_descendant(root, **i))
-                    });
-                    (jobs % 4 != 3 && !relevant, d.epoch)
-                })
+                .min_by_key(|(i, d)| (jobs % 4 != 3 && !waited_for(&s, **i), d.epoch))
                 .map(|(&id, d)| (id, d.clone()));
             match next {
                 Some((id, dirty)) => Some((
@@ -948,6 +1042,12 @@ fn run<C: Capture>(shared: Arc<Shared>, mut capture: C) {
         let result = result.and_then(|observation| s.tree.commit(id, observation));
         match result {
             Ok(()) => {
+                let failures = s
+                    .dirty
+                    .iter()
+                    .filter(|(_, d)| d.failures > 0)
+                    .map(|(&node, d)| (node, d.failures))
+                    .collect();
                 let covered: Vec<_> = s
                     .dirty
                     .iter()
@@ -965,6 +1065,13 @@ fn run<C: Capture>(shared: Arc<Shared>, mut capture: C) {
                 if id == 0 {
                     s.membership_at = Instant::now();
                 }
+                // Still dirty because of events during the capture, but it did recover.
+                if let Some(d) = s.dirty.get_mut(&id) {
+                    d.error = None;
+                    d.failures = 0;
+                    d.failed_at = None;
+                }
+                retry_truncated(&mut s, &failures);
             }
             Err(error) => {
                 log::debug!(
@@ -979,9 +1086,16 @@ fn run<C: Capture>(shared: Arc<Shared>, mut capture: C) {
                     s.tree.revision(),
                     error
                 );
+                let waited_for = waited_for(&s, id);
                 if let Some(d) = s.dirty.get_mut(&id) {
-                    d.error = Some(format!("{phase}: {error}"));
-                    d.retry_at = Instant::now() + Duration::from_secs(1);
+                    d.fail(format!("{phase}: {error}"), waited_for);
+                    log::debug!(
+                        "tree_retry target={} failures={} delay_ms={} waited_for={}",
+                        id,
+                        d.failures,
+                        retry_delay(d.failures, waited_for).as_millis(),
+                        waited_for
+                    );
                 }
                 // A vanished target needs its parent's membership checked, never a global subtree walk.
                 if id != 0 && s.tree.get_tree().has_node(id) {
@@ -1327,6 +1441,7 @@ mod tests {
     use crate::{Observation, SaveUIElement};
     fn obs(id: i32, children: Option<Vec<Observation>>) -> Observation {
         Observation {
+            gap: crate::MembershipGap::None,
             properties: SaveUIElement::fixture(id, if id == 1 { "Desktop" } else { "App" }, "Pane"),
             children,
         }
@@ -1462,6 +1577,7 @@ mod tests {
         let mut window = obs(
             2,
             Some(vec![Observation {
+                gap: crate::MembershipGap::None,
                 properties: props,
                 children: None,
             }]),
@@ -1848,6 +1964,7 @@ mod tests {
                 .clone()
                 .unwrap_or_else(|| SaveUIElement::fixture(1, "Desktop", "Pane"));
             Ok(Observation {
+                gap: crate::MembershipGap::None,
                 properties: p,
                 children: if r.kind == CaptureKind::Properties {
                     None
@@ -1890,6 +2007,7 @@ mod tests {
                     .unwrap()
                     .push((request.kind, properties.get_runtime_id().to_vec()));
                 Ok(Observation {
+                    gap: crate::MembershipGap::None,
                     properties,
                     children: Some(vec![]),
                 })
@@ -2088,6 +2206,7 @@ mod tests {
                     self.release.recv_timeout(Duration::from_secs(3)).unwrap();
                 }
                 Ok(Observation {
+                    gap: crate::MembershipGap::None,
                     properties: r.target.clone().unwrap(),
                     children: None,
                 })
@@ -2137,6 +2256,189 @@ mod tests {
         assert_eq!(error.revision, revision);
         assert_eq!(service.snapshot().revision(), revision);
         assert!(error.reason.contains("provider unavailable"));
+    }
+
+    #[test]
+    fn retry_delay_doubles_up_to_the_limit_for_its_audience() {
+        let seconds = |waited_for| {
+            [0, 1, 2, 3, 4, 7, 8, u32::MAX].map(|n| retry_delay(n, waited_for).as_secs())
+        };
+        assert_eq!(seconds(false), [1, 1, 2, 4, 8, 60, 60, 60]);
+        assert_eq!(seconds(true), [1, 1, 2, 4, 5, 5, 5, 5]);
+    }
+
+    /// Desktop 1 with windows 2 and 3; window 2 fails until `fixed`.
+    fn failing_window() -> (TreeService, usize, Arc<AtomicBool>) {
+        struct Failing(Arc<AtomicBool>);
+        impl Capture for Failing {
+            fn capture(
+                &mut self,
+                r: &CaptureRequest,
+                _: &AtomicBool,
+            ) -> Result<Observation, String> {
+                match r.target.as_ref().unwrap().get_runtime_id()[1] {
+                    1 => Ok(obs(1, Some(vec![obs(2, None), obs(3, None)]))),
+                    2 if !self.0.load(Ordering::SeqCst) => Err("provider unavailable".into()),
+                    id => Ok(obs(id, Some(vec![]))),
+                }
+            }
+        }
+        let fixed = Arc::new(AtomicBool::new(false));
+        let capture_fixed = fixed.clone();
+        let mut other = obs(3, Some(vec![]));
+        other.properties = SaveUIElement::fixture(3, "Other", "Pane");
+        let service = TreeService::with_capture(
+            UITree::from_observation(obs(1, Some(vec![obs(2, Some(vec![])), other]))).unwrap(),
+            move || Failing(capture_fixed),
+        );
+        let window = service.snapshot().index_for_id(&[42, 2]).unwrap();
+        service.invalidate(window, CaptureKind::Subtree);
+        (service, window, fixed)
+    }
+    /// Waits for `failures` consecutive failures with no other repair pending.
+    fn wait_failures(service: &TreeService, window: usize, failures: u32) -> Dirty {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut s = service.shared.state.lock().unwrap();
+        loop {
+            if let Some(d) = s.dirty.get(&window)
+                && d.failures == failures
+                && s.dirty.len() == 1
+            {
+                return d.clone();
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "expected {failures} failures");
+            s = service.shared.changed.wait_timeout(s, remaining).unwrap().0;
+        }
+    }
+    /// Pretends the window has failed often and is due now, then lets it fail again.
+    fn back_off(service: &TreeService, window: usize) -> Dirty {
+        wait_failures(service, window, 1);
+        {
+            let mut s = service.shared.state.lock().unwrap();
+            let d = s.dirty.get_mut(&window).unwrap();
+            d.failures = 9;
+            d.retry_at = Instant::now();
+        }
+        service.shared.changed.notify_all();
+        let d = wait_failures(service, window, 10);
+        assert_eq!(d.retry_at - d.failed_at.unwrap(), MAX_BACKGROUND_RETRY);
+        d
+    }
+
+    #[test]
+    fn events_and_unrelated_queries_do_not_shorten_a_background_backoff() {
+        let (service, window, _) = failing_window();
+        let before = back_off(&service, window);
+        service.invalidate(window, CaptureKind::Subtree);
+        service.invalidate_action(&[42, 2]);
+        service
+            .ensure(Some("Other"), Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        let after = wait_failures(&service, window, 10);
+        assert_eq!(after.retry_at, before.retry_at);
+    }
+
+    #[test]
+    fn a_query_bypasses_the_backoff_and_recovery_clears_it() {
+        let (service, window, fixed) = failing_window();
+        back_off(&service, window);
+        fixed.store(true, Ordering::SeqCst);
+        service
+            .ensure(Some("App"), Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        assert!(service.shared.state.lock().unwrap().dirty.is_empty());
+    }
+
+    #[test]
+    fn failures_during_a_wait_use_the_shorter_limit() {
+        let (service, window, _) = failing_window();
+        back_off(&service, window);
+        let error = service
+            .ensure(Some("App"), Instant::now() + Duration::from_millis(1500))
+            .unwrap_err();
+        assert!(error.reason.contains("provider unavailable"));
+        let d = wait_failures(&service, window, 11);
+        assert_eq!(d.retry_at - d.failed_at.unwrap(), MAX_WAITED_RETRY);
+    }
+
+    #[test]
+    fn explicit_refresh_retries_immediately_with_a_clean_history() {
+        let (service, window, _) = failing_window();
+        let first = back_off(&service, window).failed_at.unwrap();
+        service.request_region(window);
+        let d = wait_failures(&service, window, 1);
+        assert!(d.failed_at.unwrap() - first < FIRST_RETRY);
+        assert_eq!(d.retry_at - d.failed_at.unwrap(), FIRST_RETRY);
+    }
+
+    #[test]
+    fn an_expanded_branch_limits_the_backoff_without_spinning() {
+        let (service, window, _) = failing_window();
+        let failed_at = back_off(&service, window).failed_at.unwrap();
+        for _ in 0..100 {
+            service.request_children(window); // once per rendered frame
+        }
+        let d = wait_failures(&service, window, 10);
+        assert_eq!(d.retry_at, failed_at + MAX_WAITED_RETRY);
+    }
+
+    #[test]
+    fn truncated_membership_is_retried_narrowly_and_never_certified() {
+        // Window 2 holds list 3, whose enumeration breaks off until `fixed`.
+        struct Broken {
+            fixed: Arc<AtomicBool>,
+            calls: Arc<Mutex<Vec<(i32, CaptureKind)>>>,
+        }
+        impl Capture for Broken {
+            fn capture(
+                &mut self,
+                r: &CaptureRequest,
+                _: &AtomicBool,
+            ) -> Result<Observation, String> {
+                let id = r.target.as_ref().unwrap().get_runtime_id()[1];
+                self.calls.lock().unwrap().push((id, r.kind));
+                let mut list = obs(3, Some(vec![obs(4, Some(vec![]))]));
+                if !self.fixed.load(Ordering::SeqCst) {
+                    list.gap = crate::MembershipGap::Truncated;
+                }
+                Ok(match id {
+                    1 => obs(1, Some(vec![obs(2, None)])),
+                    2 => obs(2, Some(vec![list])),
+                    _ => list,
+                })
+            }
+        }
+        let fixed = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (f, c) = (fixed.clone(), calls.clone());
+        let service = TreeService::with_capture(
+            UITree::from_observation(obs(1, Some(vec![obs(2, None)]))).unwrap(),
+            move || Broken { fixed: f, calls: c },
+        );
+        let error = service
+            .ensure(None, Instant::now() + Duration::from_millis(500))
+            .unwrap_err();
+        assert!(error.reason.contains("became unavailable"), "{error}");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [(2, CaptureKind::Subtree)],
+            "a waiting query must not spin on the broken node"
+        );
+        let list = service.snapshot().index_for_id(&[42, 3]).unwrap();
+        wait_failures(&service, list, 1);
+        let d = wait_failures(&service, list, 2);
+        assert_eq!(d.retry_at - d.failed_at.unwrap(), Duration::from_secs(2));
+        assert!(service.snapshot().index_for_id(&[42, 4]).is_some());
+        fixed.store(true, Ordering::SeqCst);
+        service
+            .ensure(None, Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        assert!(
+            !calls.lock().unwrap()[1..].contains(&(2, CaptureKind::Subtree)),
+            "only the broken node is recaptured"
+        );
+        assert!(calls.lock().unwrap().contains(&(3, CaptureKind::Children)));
     }
 
     #[test]
@@ -2269,6 +2571,7 @@ mod tests {
                     .unwrap()
                     .push(properties.get_runtime_id().to_vec());
                 Ok(Observation {
+                    gap: crate::MembershipGap::None,
                     properties,
                     children: Some(vec![]),
                 })
