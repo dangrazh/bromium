@@ -36,7 +36,9 @@ docs_for_agents/
 .venv/
 pyo3venv/
 .pyo3venv/
+.py03venv312/
 env/
+
 # bin/
 build/
 develop-eggs/
