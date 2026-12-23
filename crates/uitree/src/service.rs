@@ -8,7 +8,7 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -90,7 +90,8 @@ fn retry_delay(failures: u32, waited_for: bool) -> Duration {
     (FIRST_RETRY * (1 << doublings)).min(limit)
 }
 struct State {
-    tree: UITree,
+    /// Replaced, never modified: readers and builders keep using their version.
+    tree: Arc<UITree>,
     dirty: HashMap<usize, Dirty>,
     epoch: u64,
     membership_at: Instant,
@@ -167,7 +168,7 @@ impl TreeService {
         let initialized = tree.is_initialized();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                tree,
+                tree: Arc::new(tree),
                 dirty: HashMap::new(),
                 epoch: 0,
                 invalidated_at: HashMap::new(),
@@ -196,18 +197,22 @@ impl TreeService {
         }
     }
     pub fn snapshot(&self) -> UITree {
-        self.shared.state.lock().unwrap().tree.clone()
+        Arc::unwrap_or_clone(self.tree())
+    }
+    /// The committed tree. Copying or searching it does not need the lock.
+    fn tree(&self) -> Arc<UITree> {
+        Arc::clone(&self.shared.state.lock().unwrap().tree)
     }
     pub(crate) fn point_capture_context(&self) -> (u64, Option<u32>) {
         let s = self.shared.state.lock().unwrap();
         (s.epoch, s.excluded_process)
     }
-    /// The unique cached node for a native window handle, read under the lock without cloning the tree.
+    /// The unique cached node for a native window handle, without cloning the tree.
     pub(crate) fn region_for_handle(&self, handle: isize) -> Option<usize> {
-        crate::point::cached_region(&self.shared.state.lock().unwrap().tree, handle)
+        crate::point::cached_region(&self.tree(), handle)
     }
     pub(crate) fn point_host_hints(&self, x: i32, y: i32) -> Vec<Vec<crate::ElementIdentity>> {
-        crate::point::cached_host_hints(&self.shared.state.lock().unwrap().tree, x, y)
+        crate::point::cached_host_hints(&self.tree(), x, y)
     }
 
     /// Publish a positive point observation without certifying unrelated dirty
@@ -246,34 +251,6 @@ impl TreeService {
         partial_parents: &[crate::ElementIdentity],
         compared_snapshot: bool,
     ) -> Result<(UITree, usize), PointPublishError> {
-        let mut s = self.shared.state.lock().unwrap();
-        if Instant::now() >= deadline {
-            return Err("Point capture deadline expired".into());
-        }
-        if !s.tree.is_initialized() || s.tree.node(0).1.identity() != *desktop {
-            return Err("Point capture desktop changed".into());
-        }
-        if s.excluded_process == Some(process) {
-            return Err("Point capture process excluded".into());
-        }
-        let identity = observation.properties.identity();
-        let existing = s.tree.index_for_identity(&identity);
-        if existing.is_none()
-            && s.tree
-                .indices_for_id(&identity.runtime_id)
-                .iter()
-                .any(|&id| {
-                    let cached = s.tree.node(id).1.identity();
-                    cached.handle == identity.handle && !cached.is_resolvable()
-                })
-        {
-            return Err("Point window has ambiguous cached provider identity".into());
-        }
-        if existing.is_some_and(|id| s.tree.owning_window(id) != id) {
-            return Err("Point window ancestry conflicts with cached ancestry".into());
-        }
-        // Events observed after acquisition started invalidate overlapping evidence.
-        // Older dirtiness remains queued; unrelated windows cannot block this hit.
         fn ancestry(
             node: &crate::Observation,
             target: &crate::ElementIdentity,
@@ -295,65 +272,108 @@ impl TreeService {
             false
         }
         let mut path = Vec::new();
-        if !ancestry(&observation, target, &mut path) {
-            return Err("Point observation does not contain target".into());
-        }
-        let overlap = s
-            .invalidated_at
-            .iter()
-            .find(|(identity, (epoch, _))| *epoch > started_epoch && path.contains(identity));
-        if started_epoch < s.invalidation_floor || overlap.is_some() {
-            log::debug!(
-                "point_invalidation target={target:?} started_epoch={started_epoch} current_epoch={} invalidation_floor={} overlap={overlap:?}",
-                s.epoch,
-                s.invalidation_floor
-            );
-            return Err(PointPublishError::Invalidated);
-        }
-        let mut candidate = s.tree.clone();
-        let window = match existing {
-            Some(id) => id,
-            None => candidate.discover_window(observation.properties.clone())?,
+        let contains_target = ancestry(&observation, target, &mut path);
+        let identity = observation.properties.identity();
+        // Whether the observation still applies; the cached window if there is one.
+        let check = |s: &State| -> Result<Option<usize>, PointPublishError> {
+            if Instant::now() >= deadline {
+                return Err("Point capture deadline expired".into());
+            }
+            if !s.tree.is_initialized() || s.tree.node(0).1.identity() != *desktop {
+                return Err("Point capture desktop changed".into());
+            }
+            if s.excluded_process == Some(process) {
+                return Err("Point capture process excluded".into());
+            }
+            let existing = s.tree.index_for_identity(&identity);
+            if existing.is_none()
+                && s.tree
+                    .indices_for_id(&identity.runtime_id)
+                    .iter()
+                    .any(|&id| {
+                        let cached = s.tree.node(id).1.identity();
+                        cached.handle == identity.handle && !cached.is_resolvable()
+                    })
+            {
+                return Err("Point window has ambiguous cached provider identity".into());
+            }
+            if existing.is_some_and(|id| s.tree.owning_window(id) != id) {
+                return Err("Point window ancestry conflicts with cached ancestry".into());
+            }
+            if !contains_target {
+                return Err("Point observation does not contain target".into());
+            }
+            // Events observed after acquisition started invalidate overlapping evidence.
+            // Older dirtiness remains queued; unrelated windows cannot block this hit.
+            let overlap = s
+                .invalidated_at
+                .iter()
+                .find(|(identity, (epoch, _))| *epoch > started_epoch && path.contains(identity));
+            if started_epoch < s.invalidation_floor || overlap.is_some() {
+                log::debug!(
+                    "point_invalidation target={target:?} started_epoch={started_epoch} current_epoch={} invalidation_floor={} overlap={overlap:?}",
+                    s.epoch,
+                    s.invalidation_floor
+                );
+                return Err(PointPublishError::Invalidated);
+            }
+            Ok(existing)
         };
-        candidate.commit(window, observation)?;
-        candidate.mark_partial_membership(partial_parents)?;
-        let index = candidate
-            .index_for_identity(target)
-            .filter(|&id| candidate.is_descendant(id, window))
-            .ok_or("Point target is missing or ambiguous in the captured ancestry")?;
-        if !candidate.node(index).1.identity().is_resolvable()
-            && !(compared_snapshot && target.runtime_id.is_empty() && target.occurrence.is_some())
-        {
-            return Err("Point target has snapshot-only identity".into());
-        }
-        if Instant::now() >= deadline {
-            return Err("Point publication deadline expired".into());
-        }
-        s.tree = candidate;
+        let build = |base: &UITree, existing: Option<usize>| {
+            let (window, mut candidate) = match existing {
+                Some(id) => (id, base.with_commit(id, observation.clone())?),
+                None => {
+                    let mut candidate = base.clone();
+                    let id = candidate.discover_window(observation.properties.clone())?;
+                    (id, candidate.with_commit(id, observation.clone())?)
+                }
+            };
+            candidate.mark_partial_membership(partial_parents)?;
+            let index = candidate
+                .index_for_identity(target)
+                .filter(|&id| candidate.is_descendant(id, window))
+                .ok_or("Point target is missing or ambiguous in the captured ancestry")?;
+            if !candidate.node(index).1.identity().is_resolvable()
+                && !(compared_snapshot
+                    && target.runtime_id.is_empty()
+                    && target.occurrence.is_some())
+            {
+                return Err("Point target has snapshot-only identity".to_owned());
+            }
+            Ok((candidate, window, index))
+        };
+        // The checks run again under the lock that publishes the result.
+        let (mut s, (candidate, window, index), elapsed) =
+            build_unlocked(&self.shared, check, build)?;
+        let candidate = Arc::new(candidate);
+        let replaced = std::mem::replace(&mut s.tree, Arc::clone(&candidate));
         s.discovery_epoch += 1;
         let publication = s.discovery_epoch;
         s.point_publications.insert(window, publication);
         // Do not clear any dirty region: only the spine was acquired.
-        let mut result = s.tree.clone();
-        if !result.has_complete_subtree(window)
-            || s.dirty
-                .keys()
-                .any(|&id| id == 0 || result.is_descendant(id, window))
-        {
+        let restricted = s
+            .dirty
+            .keys()
+            .any(|&id| id == 0 || candidate.is_descendant(id, window));
+        let retained = s.dirty.len();
+        self.shared.changed.notify_all();
+        drop(s);
+        drop(replaced);
+        if let Some(wake) = self.shared.waker.lock().unwrap().clone() {
+            wake();
+        }
+        let mut result = Arc::unwrap_or_clone(candidate);
+        if restricted || !result.has_complete_subtree(window) {
             result.restrict_point_locator(index);
         }
+        result.log_commit(elapsed);
         log::debug!(
             "point_lookup published_spine window={} target={} revision={} retained_dirty_regions={}",
             window,
             index,
             result.revision(),
-            s.dirty.len()
+            retained
         );
-        self.shared.changed.notify_all();
-        drop(s);
-        if let Some(wake) = self.shared.waker.lock().unwrap().clone() {
-            wake();
-        }
         Ok((result, index))
     }
     pub fn revision(&self) -> u64 {
@@ -363,16 +383,15 @@ impl TreeService {
         *self.shared.waker.lock().unwrap() = Some(Arc::new(wake));
     }
     pub fn cached_count(&self, title: Option<&str>) -> usize {
-        let s = self.shared.state.lock().unwrap();
-        let roots = windows(&s.tree, title);
-        s.tree
-            .get_elements()
+        let tree = self.tree();
+        let roots = windows(&tree, title);
+        tree.get_elements()
             .iter()
             .filter(|e| {
                 e.get_tree_index() == 0
                     || roots
                         .iter()
-                        .any(|&r| s.tree.is_descendant(e.get_tree_index(), r))
+                        .any(|&r| tree.is_descendant(e.get_tree_index(), r))
             })
             .count()
     }
@@ -442,7 +461,7 @@ impl TreeService {
         }
     }
     pub fn cached_view(&self, title: Option<&str>) -> UITree {
-        self.shared.state.lock().unwrap().tree.view(title)
+        self.tree().view(title)
     }
     /// Reconcile possible removal after an action such as Close. For top-level
     /// windows this is shallow desktop membership, never desktop descendants.
@@ -683,7 +702,9 @@ impl TreeService {
                 .map(|(&id, _)| id)
                 .collect();
             if s.tree.is_initialized() && blocking.is_empty() {
-                return Ok(s.tree.view(title));
+                let tree = Arc::clone(&s.tree);
+                drop(s);
+                return Ok(tree.view(title));
             }
             // A new query does not sit out a background backoff. Once per region:
             // failures during this wait back off again, up to MAX_WAITED_RETRY.
@@ -1055,22 +1076,35 @@ fn run<C: Capture>(shared: Arc<Shared>, mut capture: C) {
         }))
         .unwrap_or_else(|_| Err("Capture worker panicked; coverage retained for retry".into()));
         let phase = if result.is_ok() { "commit" } else { "capture" };
-        let mut s = shared.state.lock().unwrap();
-        s.capturing = None;
-        let existing: std::collections::HashSet<_> = s
-            .tree
-            .get_elements()
-            .iter()
-            .map(|e| e.get_tree_index())
-            .collect();
-        s.point_publications.retain(|id, _| existing.contains(id));
-        if discovery_epoch != s.discovery_epoch
-            && (id == 0
-                || s.point_publications.iter().any(|(&window, &epoch)| {
-                    epoch > discovery_epoch
-                        && (s.tree.is_descendant(id, window) || s.tree.is_descendant(window, id))
-                }))
-        {
+        // Events keep counting as "during the capture" until its result is published.
+        let published = build_unlocked(
+            &shared,
+            |s| {
+                // A newer point observation of the same window wins.
+                let superseded = discovery_epoch != s.discovery_epoch
+                    && (id == 0
+                        || s.point_publications.iter().any(|(&window, &epoch)| {
+                            epoch > discovery_epoch
+                                && (s.tree.is_descendant(id, window)
+                                    || s.tree.is_descendant(window, id))
+                        }));
+                if superseded { Err(Superseded) } else { Ok(()) }
+            },
+            |base, ()| {
+                Ok(result
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|observation| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            base.with_commit(id, observation.clone())
+                        }))
+                        .unwrap_or_else(|_| Err("Tree update panicked; tree unchanged".into()))
+                    }))
+            },
+        );
+        let Ok((mut s, result, elapsed)) = published else {
+            let mut s = shared.state.lock().unwrap();
+            s.capturing = None;
             fold_again(&mut s, id);
             log::debug!(
                 "tree_capture_superseded target={} identity={:?} reason=point_discovery captured_epoch={} current_epoch={}",
@@ -1081,8 +1115,21 @@ fn run<C: Capture>(shared: Arc<Shared>, mut capture: C) {
             );
             shared.changed.notify_all();
             continue;
+        };
+        s.capturing = None;
+        // Large trees are released after the lock.
+        let mut replaced = None;
+        let result = result.map(|tree| {
+            replaced = Some(std::mem::replace(&mut s.tree, Arc::new(tree)));
+        });
+        {
+            let State {
+                point_publications,
+                tree,
+                ..
+            } = &mut *s;
+            point_publications.retain(|&id, _| tree.get_tree().has_node(id));
         }
-        let result = result.and_then(|observation| s.tree.commit(id, observation));
         match result {
             Ok(()) => {
                 let failures = s
@@ -1156,11 +1203,53 @@ fn run<C: Capture>(shared: Arc<Shared>, mut capture: C) {
             }
         }
         shared.changed.notify_all();
+        let committed = replaced.is_some().then(|| Arc::clone(&s.tree));
         drop(s);
+        drop(replaced);
+        if let Some(tree) = committed {
+            tree.log_commit(elapsed);
+        }
         if let Some(wake) = shared.waker.lock().unwrap().clone() {
             wake();
         }
     }
+}
+struct Superseded;
+impl From<String> for Superseded {
+    fn from(_: String) -> Self {
+        unreachable!("the worker's build reports failures in its result")
+    }
+}
+/// Attempts to build a new tree without the lock before building under it, so
+/// that frequent publications by others cannot postpone this one forever.
+const UNLOCKED_ATTEMPTS: usize = 2;
+/// Builds something from the committed tree without blocking events and readers.
+/// Returns it with the lock held and the tree it was built from still committed,
+/// so the caller can publish it. `check` runs under the lock, last right before
+/// returning; its error abandons the attempt.
+fn build_unlocked<'a, C, T, E: From<String>>(
+    shared: &'a Shared,
+    check: impl Fn(&State) -> Result<C, E>,
+    build: impl Fn(&UITree, C) -> Result<T, String>,
+) -> Result<(MutexGuard<'a, State>, T, Duration), E> {
+    let mut built: Option<(Arc<UITree>, Result<T, String>, Duration)> = None;
+    for attempt in 0.. {
+        let s = shared.state.lock().unwrap();
+        let checked = check(&s)?;
+        if let Some((_, result, elapsed)) = built.take_if(|(base, ..)| Arc::ptr_eq(base, &s.tree)) {
+            return Ok((s, result?, elapsed));
+        }
+        let started = Instant::now();
+        if attempt == UNLOCKED_ATTEMPTS {
+            let result = build(&s.tree, checked)?;
+            return Ok((s, result, started.elapsed()));
+        }
+        let base = Arc::clone(&s.tree);
+        drop(s);
+        let result = build(&base, checked);
+        built = Some((base, result, started.elapsed()));
+    }
+    unreachable!()
 }
 
 /// Invalidate because of an event. Logs what first made a region stale.
@@ -1788,7 +1877,7 @@ mod tests {
             let parent = s.tree.index_for_id(&[42, 2]).unwrap();
             assert_eq!(s.dirty[&parent].kind, CaptureKind::Observed);
             assert!(!s.dirty.contains_key(&weak[0]));
-            s.tree.commit(0, rows()).unwrap();
+            Arc::make_mut(&mut s.tree).commit(0, rows()).unwrap();
         }
         for token in weak {
             assert!(service.live_request(&[42, -122], Some(token)).is_err());
@@ -2081,7 +2170,7 @@ mod tests {
             let mut s = service.shared.state.lock().unwrap();
             let mut removed = obs(1, Some(vec![]));
             removed.properties = removed.properties.with_handle(111);
-            s.tree.commit(0, removed).unwrap();
+            Arc::make_mut(&mut s.tree).commit(0, removed).unwrap();
         }
         assert!(service.live_request(&[42, 2], Some(index)).is_err());
     }
@@ -2174,12 +2263,7 @@ mod tests {
         let snapshot = service.snapshot();
         let mut patch = snapshot.observation(snapshot.index_for_id(&[42, 2]).unwrap());
         patch.children.as_mut().unwrap().remove(0);
-        service
-            .shared
-            .state
-            .lock()
-            .unwrap()
-            .tree
+        Arc::make_mut(&mut service.shared.state.lock().unwrap().tree)
             .commit(snapshot.index_for_id(&[42, 2]).unwrap(), patch)
             .unwrap();
         assert!(service.live_request(&[42, -11], Some(fields[0])).is_err());
@@ -2313,7 +2397,9 @@ mod tests {
         {
             let mut s = service.shared.state.lock().unwrap();
             let owner = s.tree.index_for_id(&[42, 2]).unwrap();
-            s.tree.commit(owner, obs(2, Some(vec![input]))).unwrap();
+            Arc::make_mut(&mut s.tree)
+                .commit(owner, obs(2, Some(vec![input])))
+                .unwrap();
         }
         assert!(
             service
@@ -2347,9 +2433,10 @@ mod tests {
         let old = service.snapshot().index_for_id(&[42, 2]).unwrap();
         {
             let mut state = service.shared.state.lock().unwrap();
-            state.tree.commit(0, obs(1, Some(vec![]))).unwrap();
-            state
-                .tree
+            Arc::make_mut(&mut state.tree)
+                .commit(0, obs(1, Some(vec![])))
+                .unwrap();
+            Arc::make_mut(&mut state.tree)
                 .commit(0, obs(1, Some(vec![obs(2, Some(vec![]))])))
                 .unwrap();
         }
@@ -2969,6 +3056,97 @@ mod tests {
             Change::Region(CaptureKind::Properties),
         );
         assert!(s.uncached.is_empty());
+    }
+
+    /// Point publications and background commits build trees concurrently; neither
+    /// may overwrite what the other published.
+    #[test]
+    fn concurrent_publications_are_never_lost() {
+        let rows = |n| (100..100 + n).map(|i| obs(i, Some(vec![]))).collect();
+        let live = obs(1, Some(vec![obs(2, Some(rows(400))), obs(3, Some(vec![]))]));
+        let service =
+            TreeService::with_capture(UITree::from_observation(live.clone()).unwrap(), || Exact {
+                live,
+                calls: Arc::default(),
+            });
+        let tree = service.snapshot();
+        let busy = tree.index_for_id(&[42, 2]).unwrap();
+        let desktop = tree.node(0).1.identity();
+        let start = tree.revision();
+        let stop = Arc::new(AtomicBool::new(false));
+        let events = {
+            let (service, stop) = (service.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    service.invalidate(busy, CaptureKind::Properties);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        const PUBLICATIONS: i32 = 60;
+        for i in 0..PUBLICATIONS {
+            let patch = obs(3, Some(vec![obs(10_000 + i, Some(vec![]))]));
+            let target = patch.children.as_ref().unwrap()[0].properties.identity();
+            let epoch = service.point_capture_context().0;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (_, index) = service
+                .publish_point(&desktop, patch, &target, 456, epoch, deadline)
+                .unwrap();
+            thread::sleep(Duration::from_millis(5));
+            let tree = service.snapshot();
+            assert_eq!(
+                tree.index_for_identity(&target),
+                Some(index),
+                "publication {i} was lost"
+            );
+            assert_eq!(tree.children(busy).len(), 400);
+        }
+        stop.store(true, Ordering::Relaxed);
+        events.join().unwrap();
+        wait_clean(&service);
+        let background = service.revision() - start - PUBLICATIONS as u64;
+        assert!(background > 3, "only {background} background commits");
+    }
+
+    #[test]
+    fn building_does_not_hold_the_lock_and_restarts_when_overtaken() {
+        let service = TreeService::with_capture(
+            UITree::from_observation(obs(1, Some(vec![obs(2, None)]))).unwrap(),
+            || Fake {
+                calls: Arc::default(),
+                delay: Duration::ZERO,
+            },
+        );
+        let replace = |s: &mut State| s.tree = Arc::new((*s.tree).clone());
+        // (publications by others, builds, whether the last one ran under the lock)
+        for (overtaken, builds, locked) in [(0, 1, false), (1, 2, false), (9, 3, true)] {
+            let runs = std::cell::Cell::new(0);
+            let last_locked = std::cell::Cell::new(false);
+            let (s, base, _) = build_unlocked(
+                &service.shared,
+                |_| Ok::<_, String>(()),
+                |base, ()| {
+                    runs.set(runs.get() + 1);
+                    // The idle worker may hold the lock for a moment.
+                    let free = (0..50).find_map(|_| {
+                        let guard = service.shared.state.try_lock().ok();
+                        if guard.is_none() {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        guard
+                    });
+                    match free {
+                        Some(mut s) if runs.get() <= overtaken => replace(&mut s),
+                        Some(_) => {}
+                        None => last_locked.set(true),
+                    }
+                    Ok(std::ptr::from_ref(base))
+                },
+            )
+            .unwrap();
+            assert_eq!((runs.get(), last_locked.get()), (builds, locked));
+            assert!(std::ptr::eq(base, Arc::as_ptr(&s.tree)));
+        }
     }
 
     #[test]

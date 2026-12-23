@@ -7,7 +7,7 @@ use quick_xml::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, atomic::AtomicBool, mpsc::Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// What a capture could not read about an element's enumerated children.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -217,8 +217,27 @@ impl UITree {
 
     /// Apply a complete observation for its declared coverage, preserving unobserved descendants.
     /// All validation and projections finish before publishing the candidate.
-    pub fn commit(&mut self, target: usize, mut observation: Observation) -> Result<(), String> {
+    pub fn commit(&mut self, target: usize, observation: Observation) -> Result<(), String> {
         let started = Instant::now();
+        *self = self.with_commit(target, observation)?;
+        self.log_commit(started.elapsed());
+        Ok(())
+    }
+    pub(crate) fn log_commit(&self, elapsed: Duration) {
+        log::debug!(
+            "tree_commit revision={} nodes={} elapsed_us={}",
+            self.revision,
+            self.ui_elements.len(),
+            elapsed.as_micros()
+        );
+    }
+    /// The tree after a commit, leaving this one untouched. Takes time proportional
+    /// to the whole tree, so shared trees are committed without holding their lock.
+    pub(crate) fn with_commit(
+        &self,
+        target: usize,
+        mut observation: Observation,
+    ) -> Result<Self, String> {
         if !self.tree.has_node(target) {
             return Err("Capture target was removed".into());
         }
@@ -263,14 +282,7 @@ impl UITree {
         candidate.merge(target, observation)?;
         candidate.rebuild()?;
         candidate.revision = self.revision + 1;
-        *self = candidate;
-        log::debug!(
-            "tree_commit revision={} nodes={} elapsed_us={}",
-            self.revision,
-            self.ui_elements.len(),
-            started.elapsed().as_micros()
-        );
-        Ok(())
+        Ok(candidate)
     }
 
     /// Add one positively discovered desktop child without asserting that its

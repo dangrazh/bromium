@@ -82,7 +82,8 @@ Rules that keep it correct:
 - Failed repairs back off per region: 1, 2, 4 … 60 s in the background, at most 5 s while a query or expanded GUI branch needs the region. A new query retries within 1 s of the last failure; explicit refreshes (`refresh`, `request_region`) retry at once and reset the count, so never call them per frame (`request_children` is safe). Events never shorten a backoff.
 - `event_scope.rs` decides which region an event affects; keep it free of locks and provider calls. Newly added elements are not cached, so the event thread (not the callback) looks up their parent and re-lists only that.
 - Events that arrive during a capture are kept apart from it (`Dirty::again`, `State::uncached`) and repaired individually afterwards. Merging them into the running capture would make a busy window repeat full reads forever.
-- Never hold the state lock across a provider call.
+- Never hold the state lock across a provider call, or while copying or rebuilding the tree: event callbacks and all readers wait on it.
+- `State::tree` is an `Arc<UITree>` that is replaced, never modified. Publish through `build_unlocked`: it builds from the current tree without the lock, then retries if another thread published meanwhile (after two attempts it builds under the lock, so it always finishes). Its `check` runs again under the publishing lock; put every validity condition there.
 - An element that vanishes mid-capture (`UIA_E_ELEMENTNOTAVAILABLE`) must not fail the whole capture. `capture_children.rs` lists the parent's children once more, then records a `MembershipGap`: `Skipped` (usable, but locators there are not certified unique) or `Truncated` (stays unobserved; only that node is retried). Other errors still abort. Windows describes this code as "An event was unable to invoke any of the subscribers".
 
 ### Reads are deadline-bound and fail closed
@@ -99,7 +100,7 @@ Pass one deadline through every step of an operation instead of starting a new t
 - `xml_dom_tree`, `ui_elements` and `runtime_indices` are projections rebuilt from it. Never edit them independently.
 - `coverage` and `partial_membership` record what has actually been observed.
 
-Change the tree only through `commit`, which validates an `Observation`, applies it to a clone, rebuilds the projections and then publishes with a new `revision`. A failed commit leaves the old tree intact.
+Change the tree only through `commit` (`with_commit` for the shared tree), which validates an `Observation`, applies it to a clone, rebuilds the projections and then publishes with a new `revision`. A failed commit leaves the old tree intact.
 
 XPath runs against `xml_dom_tree`. The parsed document is cached per thread in `xmlutil::xpath_eval` and keyed by the XML text, so it needs no manual invalidation.
 
