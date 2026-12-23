@@ -34,67 +34,102 @@ maturin build --release
 python tests/app_start_danipc.py  # the ad-hoc integration scripts live in tests/ and examples/
 ```
 
-`ci.ps1 -Patch | -Minor` is the release pipeline: bumps `crates/bromium/Cargo.toml` version, `cargo build --release`, `git add . && git commit`, then `maturin develop`/`build --release`/`publish`. It hardcodes the workspace path and expects a venv at `crates/bromium/.pyo3venv`. **It commits and publishes to PyPI — never run it to "just build".**
+`ci.ps1 -Patch | -Minor` is the release pipeline: bumps `crates/bromium/Cargo.toml` version, `cargo build --release`, `git add . && git commit`, then `maturin develop`/`build --release`/`publish`. It hardcodes the workspace path and expects a venv at `crates/bromium/.py03venv312`. **It commits everything in the working tree (untracked files included) and publishes to PyPI — never run it to "just build".**
 
-There are no Rust integration-test directories; `crates/bromium/tests/` and `crates/bromium/examples/` hold Python scripts run by hand against real applications.
+Rust tests are all in-crate; there are no Rust integration tests (`crates/bromium/tests/fixture_launcher.rs` is a helper executable for the Python suite). The Python tests in `crates/bromium/tests/` run against an installed development wheel (except `test_point_capture_live.py`, which needs none):
+
+- `test_api_contract.py` is offline and checks `bromium.pyi` against the built module.
+- The other `test_*.py` files, and `crates/uiexplore/tests/test_gui_live.py`, drive a live desktop and are opt-in via `BROMIUM_LIVE_TESTS=1` (or `--live` for `test_app_start_incremental.py`).
+- See `crates/bromium/tests/README_INCREMENTAL.md` for setup and exact commands. The remaining scripts there and in `examples/` are run by hand against real applications.
 
 ## Crate graph
 
 ```
-bromium (cdylib+rlib, PyO3)  ─┬─> uitree ──┬─> xmlutil
-                              ├─> screen-capture
-                              └─> bromium-common
-uiexplore (bin: uiexplore, start_screen) ─┬─> uitree, xmlutil
-                                          ├─> winevent-monitor
-                                          └─> bromium-common
+bromium (cdylib+rlib, PyO3)               ─┬─> uitree ─┬─> xmlutil
+                                           │           ├─> winevent-monitor ──> bromium-common
+                                           │           └─> bromium-common
+                                           ├─> screen-capture
+                                           └─> bromium-common
+uiexplore (bins: uiexplore, start_screen) ─┬─> uitree
+                                           ├─> xmlutil
+                                           └─> bromium-common
 ```
 
+(`uiexplore` also declares `winevent-monitor` but no longer uses it; desktop events reach it through `uitree`.)
+
 - **`bromium-common`** — shared primitives: `get_ui_automation_instance()` (the single `UIAutomation` entry point), `RuntimeIdFilter`, `execute_with_timeout`, `format_runtime_id` / `format_runtime_id_dotted` (canonical `"1-2-3"` formatting, `"0-0-0-0"` for empty), `rectangle`.
-- **`uitree`** — walks the live UI Automation tree and produces a `UITree`.
+- **`uitree`** — owns the cached UI tree: capture, event-driven invalidation and repair, queries, and coordinate lookup. Both products go through its `TreeService`.
 - **`xmlutil`** — XML serialization, XPath evaluation (`xee-xpath` + `xot`/`roxmltree`), and XPath *generation* from a runtime ID.
 - **`screen-capture`** — standalone Win32 screenshot/monitor/window/video capture library.
-- **`winevent-monitor`** — polling wrapper over `win_event_hook`; `check_for_events()` drains queued WinEvents (used by UI Explore to react to desktop changes).
-- **`uiexplore`** — the GUI. `main.rs` builds the tree on a worker thread while `bin/start_screen.rs` shows a splash window as a *separate process*; the two coordinate through `signal_file` (parent writes a signal file named by the child's PID to tell it to close).
+- **`winevent-monitor`** — polling wrapper over `win_event_hook`; `check_for_events()` drains queued WinEvents. Used by `TreeService`'s event thread to invalidate regions.
+- **`uiexplore`** — the GUI. The window opens immediately on an empty tree and fills in as `TreeService` publishes. The splash screen (`bin/start_screen.rs`, `signal_file`, `launch_start_screen`) still exists but nothing launches it.
 
 ## Core architecture
 
-### `uitree::UITree` is the central data structure
+Background on the design: root `README.md` ("Tree state and freshness") and `bromium_docs_for_agents/done/TREE_INCREMENTAL_*.md`.
 
-One tree build produces four parallel representations that must stay consistent:
+### `TreeService` owns the tree (`uitree/src/service.rs`)
 
-- `tree: UITreeMap<()>` — arena/index-based tree in `tree_map.rs`. Removal is a **tombstone** (`is_alive = false`), so indices stay stable; any traversal must skip dead nodes.
-- `xml_dom_tree: String` — the whole desktop serialized as XML (`quick-xml`), which is what XPath queries actually run against.
-- `ui_elements: Vec<UIElementInTree>` — the flat list of elements with their properties.
-- `node_to_elem: Vec<usize>` — maps tree-node index → position in `ui_elements`, built by runtime ID with a tree-index fallback for elements whose runtime ID is empty.
-- `xpath_cache: Mutex<Option<XpathDocCache>>` — a parsed-document cache so repeated XPath queries don't re-parse the XML string. It is deliberately **not** cloned (`Clone` resets it to `None`).
+Each `WinDriver` and the UI Explore app holds a `TreeService`. Clones share one controller and one committed tree. It runs:
 
-If you change how nodes are added/removed, rebuild `node_to_elem` (`rebuild_node_to_elem`) and invalidate the XPath cache.
+- **One capture worker thread**, which owns the COM objects used for capture and repairs one dirty region at a time through the `Capture` trait (`capture.rs`). Tests substitute fakes via `TreeService::with_capture`.
+- **One event thread**, which turns UIA and WinEvent notifications into dirty regions. Event callbacks must read cached properties only, never call back into the live provider.
 
-### Tree construction is always off-thread and cancellable
+Rules that keep it correct:
 
-`get_all_elements_xml(tx, root_element, max_depth, calling_window_caption, target_window_caption, cancel)` and its parallel sibling `get_all_elements_par_xml` send their result over an `mpsc::Sender`. Note the asymmetry of the two window-caption parameters: `calling_window_caption` **excludes** that window (so the tool doesn't walk itself), `target_window_caption` restricts the walk to only that window.
+- Mark regions through `invalidate*` / `request_*` (internally `mark`), choosing the narrowest `CaptureKind`: `Properties`, `Children` or `Subtree`. A desktop-root request is always reduced to `Children`; never walk the whole desktop as one subtree.
+- `mark` coalesces events for 20 ms, and failed repairs are retried after 1 s. Each repair is tagged with an epoch, so events that arrive during a capture leave the region dirty.
+- Startup captures top-level windows only. Descendants stay *unobserved* until a query or GUI expansion needs them. `Observation.children == None` means "not enumerated", which is different from an empty list.
+- Queries expire coverage by age: desktop membership after 2 s, queried windows after 30 s.
+- Never hold the state lock across a provider call.
 
-Callers spawn the walker on a thread, `recv_timeout` on the channel, and on timeout set the shared `Arc<AtomicBool>` cancel flag so the orphaned walker unwinds instead of leaking. Follow this pattern for any new tree build — the walker checks the flag at each step and a send after the receiver is gone must not panic.
+### Reads are deadline-bound and fail closed
+
+`ensure`, `ensure_query`, `ensure_region`, `membership` and `refresh` take an `Instant` deadline and wait for the required coverage. If it is still dirty or unobserved at the deadline they return `StaleTree`, which Python sees as `StaleTreeError`. Stale coverage must never be reported as "not found". `snapshot` and `cached_view` return cached state without waiting.
+
+`WinDriver::get_element_by_xpath` validates coverage and queries in a loop until a match or the deadline. `ensure_query` narrows the capture to matching windows only when the XPath is a provably downward absolute path (`absolute_window_prefix`); any other expression, such as `//Button`, needs the driver's whole scope (`window_title`, or every window). This is the main performance lever for callers.
+
+Pass one deadline through every step of an operation instead of starting a new timeout per step.
+
+### `UITree` is the committed model (`uitree/src/uiexplore_xml.rs`)
+
+- `tree: UITreeMap<SaveUIElement>` is the canonical state. Node indices are monotonic and never reused; removal reclaims storage, so check `has_node` / `try_node` before using a held index.
+- `xml_dom_tree`, `ui_elements` and `runtime_indices` are projections rebuilt from it. Never edit them independently.
+- `coverage` and `partial_membership` record what has actually been observed.
+
+Change the tree only through `commit`, which validates an `Observation`, applies it to a clone, rebuilds the projections and then publishes with a new `revision`. A failed commit leaves the old tree intact.
+
+XPath runs against `xml_dom_tree`. The parsed document is cached per thread in `xmlutil::xpath_eval` and keyed by the XML text, so it needs no manual invalidation.
+
+`get_all_elements_xml` / `get_all_elements_par_xml` are compatibility entry points used only by the `uitree` binary. Use `TreeService` in new code.
+
+### Element identity is not just the runtime ID
+
+`ElementIdentity` combines runtime ID, native window handle and, for handle-less elements, the parent chain up to the nearest native anchor. Runtime IDs alone can be ambiguous. Elements with missing or duplicate identity get a snapshot-only `occurrence` token: they can be inspected, but actions on them must fail rather than guess. Never re-identify an element by name, bounds or sibling position, and never put `NodeKey`, runtime IDs or handles in a reusable locator.
+
+Actions in `windriver.rs` re-resolve the live element through the service and then invalidate the affected region (`ActionInvalidation`). New actions should do the same.
+
+### Coordinate lookup (`uitree/src/point*.rs`)
+
+`point.rs` hit-tests bottom-up and captures only the ancestors of the hit and their immediate children, on its own bounded worker so it does not queue behind the capture worker. The `point_*.rs` files are its submodules, covering menus and XAML overlays, WebView hosts, elements without identity, the fallback, and diagnostics.
+
+- `resolve_point_with_fallback` (Python) may recapture the whole window top-down when provider ancestry is broken. It is too expensive for hover tracking.
+- `resolve_point` (UI Explore) never falls back.
+- Ambiguous or changed targets return an error, never a best guess.
 
 ### Every blocking call must release the GIL
 
-In `crates/bromium/src/windriver.rs`, all tree construction, waits, and sleeps are wrapped in `py.allow_threads(...)`. A blocking COM call made while holding the GIL freezes the caller's whole Python process. Preserve this whenever adding a `WinDriver` method that can block.
-
-### Scoped refresh in XPath lookups
-
-`WinDriver::get_element_by_xpath` first queries the cached tree. On a miss (and a non-zero timeout) it loops: `find_scoped_root_element(&xpath)` parses a `Window[@Name='…']` / `Pane[@Name='…']` predicate out of the XPath and, when a matching top-level element is found, the retry walk is rooted at that element instead of the desktop. This is the main performance lever — a full desktop walk is thousands of cross-process COM round-trips.
-
-Note the consequence: the scoped result **replaces** `self.ui_tree` wholesale, so after a scoped retry the driver's tree (and its XML document element) is rooted at that window, not at the desktop `Pane`. Absolute XPaths that start above the scoped root will no longer match. `UITree::append_or_replace_subtree` — which merges a subtree by runtime ID into an existing tree — is *not* used here; it is used by the parallel walker `get_all_elements_par_xml` to assemble per-window subtrees, and it is the only place that invalidates the XPath cache and rebuilds `node_to_elem`.
+In `crates/bromium/src/windriver.rs`, tree waits, sleeps and blocking COM calls are wrapped in `py.allow_threads(...)`. A blocking call made while holding the GIL freezes the caller's whole Python process. Preserve this whenever adding a method that can block. App launch and activation also run on the bounded worker in `deadline_worker.rs`, because an in-flight COM call cannot be cancelled.
 
 ### COM call cost dominates everything
 
-Each property read on a `UIElement` is a cross-process RPC. When touching the walker, batch property reads, avoid cloning COM smart pointers, and don't add per-element allocations. `bromium_docs_for_agents/done/PERF_UITREE_REPORT.md` documents the measured hot paths (findings `P-01`…`P-08`).
+Each property read on a `UIElement` is a cross-process RPC. When touching the walker, batch property reads, avoid cloning COM smart pointers, and don't add per-element allocations. `bromium_docs_for_agents/done/PERF_UITREE_REPORT.md` documents the hot paths measured before the incremental redesign (findings `P-01`…`P-08`); its code references may be outdated.
 
 ## Conventions
 
 - Shared third-party crates go in the root `[workspace.dependencies]` and are referenced as `foo.workspace = true`. Add new Win32 APIs by extending the `windows` feature list there, not by adding a second `windows` dependency.
-- Crates that use `unsafe` (`bromium`, `bromium-common`) set `#![deny(unsafe_op_in_unsafe_fn)]` — keep explicit `unsafe {}` blocks inside `unsafe fn`.
-- Python-facing errors map to the custom exceptions in `crates/bromium/src/exceptions.rs`: `ElementNotFoundError`, `AutomationError`, `TreeConstructionError` (a `TimeoutError` subclass). Don't leak `PyRuntimeError` from `WinDriver`/`Element` methods.
+- `bromium`, `bromium-common` and `screen-capture` set `#![deny(unsafe_op_in_unsafe_fn)]` — keep explicit `unsafe {}` blocks inside `unsafe fn`.
+- Python-facing errors map to the custom exceptions in `crates/bromium/src/exceptions.rs`: `ElementNotFoundError`, `AutomationError`, `TreeConstructionError` (startup membership or point-locator generation failed) and `StaleTreeError`; the last two subclass `TimeoutError`. Raise them through `logged_err` (or `stale_error` for a `StaleTree`) so they are logged. Invalid XPath raises `ValueError`. Don't leak `PyRuntimeError` from `WinDriver`/`Element` methods.
 - `crates/bromium/bromium.pyi` is the hand-maintained type stub and `README.md` the hand-maintained API reference — both must be updated when the PyO3 surface changes.
 - Code comments reference audit finding IDs (`F-05`, `R-P04`, `CF-28`); those trace back to the reports in `bromium_docs_for_agents/done/`. Keep the reference when editing such a line.
 - `uitree` keeps deprecated aliases (`UITreeXML`, `SaveUIElementXML`, `UIElementInTreeXML`) pointing at the unified types; prefer the canonical names in new code.
