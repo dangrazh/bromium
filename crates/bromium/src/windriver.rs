@@ -577,6 +577,7 @@ impl WinDriver {
                 service.membership(Instant::now() + Duration::from_secs(DEFAULT_TREE_TIMEOUT_SECS))
             })
             .map_err(|e| TreeConstructionError::logged_err(e.to_string()))?;
+        crate::desktop_scan::register(&service, window_title.as_deref());
         Ok(Self {
             timeout_ms: timeout_ms.unwrap_or(120000),
             tree_timeout_secs: DEFAULT_TREE_TIMEOUT_SECS,

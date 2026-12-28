@@ -5,6 +5,8 @@ use crate::{ElementIdentity, MembershipGap, Observation, SaveUIElement, UITree, 
 mod membership;
 #[path = "capture_probe.rs"]
 mod probe;
+#[path = "desktop_scan.rs"]
+pub(crate) mod scan;
 use membership::{Enumeration, WalkError, collect_children, provider_error};
 use std::{
     collections::HashMap,

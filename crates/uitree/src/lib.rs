@@ -22,7 +22,10 @@ pub mod capture;
 mod event_handler;
 mod event_scope;
 mod service;
-pub use service::{StaleTree, TreeService};
+pub use service::{StaleTree, TreeService, WeakTreeService};
+mod reconcile;
+pub use capture::scan::{DesktopScan, scan_desktop};
+pub use reconcile::{Absence, CacheState, Reconciliation, reconcile};
 mod point;
 pub use point::{
     PointHit, PointRoute, cached_region, element_at_point, resolve_point,

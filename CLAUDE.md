@@ -120,6 +120,10 @@ Actions in `windriver.rs` re-resolve the live element through the service and th
 - `resolve_point` (UI Explore) never falls back.
 - Ambiguous or changed targets return an error, never a best guess.
 
+### Diagnostic desktop scan (`uitree/src/desktop_scan.rs`, `reconcile.rs`)
+
+`bromium.scan_desktop()` reads the whole desktop with its own worker threads and compares it with the tree of every live driver (weak registry in `bromium/src/desktop_scan.rs`). It must never publish into, invalidate or request anything from a `TreeService`: repairing the cache would hide the gaps it reports. This is the only place that walks the whole desktop at once.
+
 ### Every blocking call must release the GIL
 
 In `crates/bromium/src/windriver.rs`, tree waits, sleeps and blocking COM calls are wrapped in `py.allow_threads(...)`. A blocking call made while holding the GIL freezes the caller's whole Python process. Preserve this whenever adding a method that can block. App launch and activation also run on the bounded worker in `deadline_worker.rs`, because an in-flight COM call cannot be cancelled.

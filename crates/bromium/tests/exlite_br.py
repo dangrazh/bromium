@@ -1,4 +1,4 @@
-from platform import system
+# from platform import system -> no longer used
 
 import bromium
 import keyboard
@@ -19,6 +19,11 @@ tests = [
     "VS Code - File menu -> New File...",
     ]
 test_iterator = iter(tests)
+
+def br_scan_desktop():
+    print("\nScanning entire desktop for debugging...")
+    scan = bromium.scan_desktop()
+    print(f"Snapshot: {scan.snapshot_file}, Reconciliation: {scan.reconciliation_file}, Missing: {scan.missing_count}")
 
 def br_announce_next_test():
     try:
@@ -61,12 +66,15 @@ def add_hotkeys():
     print("Press Ctrl + Shift + q to retrieve XPath.")
     keyboard.add_hotkey('ctrl+alt+n', br_announce_next_test)
     print("Press Ctrl + Alt + n to announce the next test.")
+    keyboard.add_hotkey('ctrl+alt+s', br_scan_desktop)
+    print("Press Ctrl + Alt + s to scan the desktop.")
     keyboard.wait()
         
 def Exlite():
     global driver
     driver = br_init()
     add_hotkeys()
+    print("hotkeys are set up. You can now interact with the application and use the hotkeys.")
     print()
 
 

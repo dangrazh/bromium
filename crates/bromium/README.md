@@ -459,9 +459,54 @@ relevant to the query, and `tree_status` includes outstanding region errors.
 - `enable_file_logging(enable: bool) -> None`: Enable or disable file logging.
 - `reset_log_file() -> None`: Truncates the current log file; raises `ValueError` if none is set, or `OSError` on an I/O failure.
 
+- `scan_desktop(timeout_ms=None) -> DesktopScan`: Writes a full desktop snapshot and its differences from the live trees to the log directory. See [Desktop snapshot and reconciliation](#desktop-snapshot-and-reconciliation).
+
 Logging level arguments are strings (case-insensitive), not `LogLevel` objects.
 Unrecognized strings fall back to Info. File/directory setters can raise
 `OSError`; initialization reports file setup failures on stderr instead.
+
+### Desktop snapshot and reconciliation
+
+For debugging on a target system, call this from anywhere; no driver object is needed:
+
+```python
+import bromium
+
+scan = bromium.scan_desktop()
+print(scan.snapshot_file)
+print(scan.reconciliation_file, scan.not_cached_count, scan.missing_count)
+```
+
+It reads every element on the desktop (control view, like all of Bromium) and writes
+two UTF-8 text files next to the current log file:
+
+- `bromium_desktop_<time>_<pid>_<n>.txt`: the complete UI tree, one indented line per element.
+- `bromium_reconciliation_<time>_<pid>_<n>.txt`: for each `WinDriver` alive in this
+  process, every snapshot element its live tree does not have, grouped by reason:
+
+| Group | Meaning |
+|-------|---------|
+| `MISSING` | Bromium considers the area complete and up to date, but lacks the element. It was still absent about a second later. Unless its `reason` says otherwise, it was also found on the desktop again. Look here first. |
+| `UPDATE PENDING` | Bromium knows that the area is outdated; includes the last error if updates fail. |
+| `NOT READ YET` | Bromium has not (completely) read the area. Normal for windows that were not queried. |
+| `CHANGED DURING THE SCAN` | Removed, or not found again, after the scan. |
+
+Elements cached under a different parent are listed separately and not counted.
+
+The scan never changes the live trees. To check a failing query, call `scan_desktop()`
+right after it, while the driver still exists. Reading everything can take a while and
+puts load on the applications; some only build their UI Automation tree when it is read.
+At `timeout_ms` (default 120000), what has been read is written and `complete` is False;
+the affected elements are marked `[INCOMPLETE: ...]`. A window that
+is not responding is listed as such; it delays the scan by about ten seconds, so keep
+`timeout_ms` well above that. Comparing can take a few more seconds per driver. The files
+contain the names of all elements, and therefore text shown on screen, such as mail subjects.
+
+`DesktopScan` has the read-only properties `snapshot_file`, `reconciliation_file`,
+`element_count`, `complete`, `driver_count`, `not_cached_count` and `missing_count`. The
+last two are totals over all drivers; `missing_count` is the `MISSING` group.
+Raises `AutomationError` if not even the desktop can be read, and `OSError` if a file
+cannot be written.
 
 ### Exceptions
 

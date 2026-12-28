@@ -15,6 +15,15 @@ Run commands from the workspace root; substitute your development interpreter.
 The second command explicitly skips desktop tests. It checks the configurable
 workflow and failure propagation without accessing applications.
 
+## Desktop scan
+
+`test_desktop_scan_live.py` reads the whole desktop into a temporary directory:
+
+```powershell
+$env:BROMIUM_LIVE_TESTS = "1"
+& target/incremental-venv/Scripts/python.exe -u crates/bromium/tests/test_desktop_scan_live.py
+```
+
 ## Controlled desktop suite
 
 ```powershell

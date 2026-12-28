@@ -1,14 +1,14 @@
 //! Shared incremental controller. One capture worker, bounded dirty regions,
 //! short publication locks, and deadline-bound readers.
 use crate::{
-    UITree,
+    CacheState, UITree,
     capture::{Capture, CaptureKind, CaptureRequest, ObservedScope, UiaCapture},
     event_scope::{self, NativeSource},
 };
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -126,6 +126,20 @@ pub struct TreeService {
     shared: Arc<Shared>,
     _lifetime: Arc<Lifetime>,
 }
+/// Refers to a controller without keeping it running.
+#[derive(Clone)]
+pub struct WeakTreeService {
+    shared: Weak<Shared>,
+    lifetime: Weak<Lifetime>,
+}
+impl WeakTreeService {
+    pub fn upgrade(&self) -> Option<TreeService> {
+        Some(TreeService {
+            shared: self.shared.upgrade()?,
+            _lifetime: self.lifetime.upgrade()?,
+        })
+    }
+}
 struct Lifetime(Arc<Shared>);
 impl Drop for Lifetime {
     fn drop(&mut self) {
@@ -194,6 +208,27 @@ impl TreeService {
         Self {
             _lifetime: Arc::new(Lifetime(Arc::clone(&shared))),
             shared,
+        }
+    }
+    pub fn downgrade(&self) -> WeakTreeService {
+        WeakTreeService {
+            shared: Arc::downgrade(&self.shared),
+            lifetime: Arc::downgrade(&self._lifetime),
+        }
+    }
+    /// The committed tree and what is known to be outdated in it, as of one moment.
+    pub fn cache_state(&self) -> CacheState {
+        let s = self.shared.state.lock().unwrap();
+        CacheState {
+            tree: Arc::clone(&s.tree),
+            outdated: s
+                .dirty
+                .iter()
+                .map(|(&index, d)| {
+                    let failure = d.error.clone().map(|error| (d.failures, error));
+                    (index, (d.kind, failure))
+                })
+                .collect(),
         }
     }
     pub fn snapshot(&self) -> UITree {

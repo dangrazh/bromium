@@ -716,6 +716,9 @@ impl UITree {
     pub(crate) fn truncated_nodes(&self) -> Vec<usize> {
         self.truncated.iter().copied().collect()
     }
+    pub(crate) fn has_partial_membership(&self, index: usize) -> bool {
+        self.partial_membership.contains(&index)
+    }
     /// Number of nodes with uncertified membership.
     pub(crate) fn partial_count(&self) -> usize {
         self.partial_membership.len()

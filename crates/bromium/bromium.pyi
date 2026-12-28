@@ -121,6 +121,67 @@ def reset_log_file() -> None:
 def log(message: str) -> None:
     """Log a message at the INFO level."""
     ...
+
+def scan_desktop(timeout_ms: Optional[int] = None) -> DesktopScan:
+    """
+    Read every element on the desktop and write two text files to the directory
+    of the current log file (by default %USERPROFILE%/.bromium):
+
+    - ``bromium_desktop_*.txt``: the complete UI tree.
+    - ``bromium_reconciliation_*.txt``: for each WinDriver alive in this process,
+      the snapshot elements its live tree does not have, and why.
+
+    Needs no driver object. The live trees are only read, never updated by it.
+    The files contain the names of all elements, and so text shown on screen.
+
+    Args:
+        timeout_ms: Time limit for reading the desktop; None uses 120000. What was
+            read by then is still written, and ``complete`` is False. Comparing
+            can take a few more seconds per driver.
+
+    Raises:
+        AutomationError: Not even the desktop itself could be read.
+        OSError: A file could not be written.
+    """
+    ...
+
+class DesktopScan:
+    """Files and key figures of one ``scan_desktop`` call."""
+
+    @property
+    def snapshot_file(self) -> str:
+        """Full path of the desktop snapshot."""
+        ...
+
+    @property
+    def reconciliation_file(self) -> str:
+        """Full path of the comparison with the live trees."""
+        ...
+
+    @property
+    def element_count(self) -> int:
+        """Number of elements in the snapshot."""
+        ...
+
+    @property
+    def complete(self) -> bool:
+        """False if some elements could not be read, or not before the timeout."""
+        ...
+
+    @property
+    def driver_count(self) -> int:
+        """Number of live trees compared; 0 if there is no WinDriver."""
+        ...
+
+    @property
+    def not_cached_count(self) -> int:
+        """Snapshot elements absent from a live tree for any reason, over all drivers."""
+        ...
+
+    @property
+    def missing_count(self) -> int:
+        """Those absent although the live tree counts as complete and up to date there."""
+        ...
     
 # ─── Element ──────────────────────────────────────────────────────────────────
 

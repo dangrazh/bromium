@@ -133,6 +133,10 @@ no enforced execution timeout. Serialize calls on a shared Python driver with
 a lock. A permanently blocked provider can consume its capture worker and leave
 later queries stale; a query deadline does not cancel an already-running COM call.
 
+To debug on a target system, `bromium.scan_desktop()` writes the full desktop tree, and
+what each driver's live tree lacks compared with it, to the log directory. See
+[Desktop snapshot and reconciliation](crates/bromium/README.md#desktop-snapshot-and-reconciliation).
+
 `app_window.close()` requests normal closure through the live element's UIA
 Window pattern. Unsupported elements raise `AutomationError`; unresolved or
 obsolete identities raise `ElementNotFoundError`. It never closes an ancestor,

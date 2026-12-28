@@ -293,6 +293,19 @@ pub fn get_log_file() -> PyResult<String> {
         .unwrap_or_default())
 }
 
+/// The directory of the current log file, or of the default one if none is set.
+/// Independent of whether file logging is enabled; does not open a log file.
+pub(crate) fn log_directory() -> PyResult<PathBuf> {
+    let current = {
+        let state = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        state.as_ref().map(|s| s.path.clone())
+    };
+    let file = std::path::absolute(current.unwrap_or_else(get_default_log_file))?;
+    let directory = file.parent().map(PathBuf::from).unwrap_or(file);
+    std::fs::create_dir_all(&directory)?;
+    Ok(directory)
+}
+
 pub fn enable_console_logging(enable: bool) -> PyResult<()> {
     *LOG_TO_CONSOLE.lock().unwrap_or_else(|e| e.into_inner()) = enable;
     log::info!(

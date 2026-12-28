@@ -8,6 +8,7 @@
 
 mod app_control;
 mod deadline_worker;
+mod desktop_scan;
 pub mod exceptions;
 mod logging;
 mod screen_context;
@@ -27,6 +28,7 @@ fn bromium(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<screen_context::ScreenContext>()?;
     m.add_class::<screen_context::ScreenInfo>()?;
     m.add_class::<logging::LogLevel>()?;
+    m.add_class::<desktop_scan::DesktopScan>()?;
 
     // Custom exceptions
     m.add(
@@ -58,6 +60,7 @@ fn bromium(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(logging::py_enable_file_logging, m)?)?;
     m.add_function(wrap_pyfunction!(logging::py_reset_log_file, m)?)?;
     m.add_function(wrap_pyfunction!(logging::py_log, m)?)?;
+    m.add_function(wrap_pyfunction!(desktop_scan::scan_desktop, m)?)?;
 
     Ok(())
 }
