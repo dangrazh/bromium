@@ -1,8 +1,10 @@
-import bromium
-from bromium import WinDriver
-import time
 import os
+import time
+
+import bromium
 import parutils as u
+from bromium import WinDriver
+
 
 def demo_app_launch():
     u.log("Testing bromium app launch/activation functionality...")
